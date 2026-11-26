@@ -1,5 +1,5 @@
-const SUPABASE_URL = 'https://wuxljhpekcboqhrllsnf.supabase.co';
-const SUPABASE_ANON_KEY = 'sb_publishable_dA41ClJo3HhpwwvF6efB9w_GwL3Td_4';
+const SUPABASE_URL = 'https://jgzqpacipsixuzqbavrp.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_jPkj--OYtigrj_tQGttX6Q_Y7PgyyHM';
 
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
