@@ -17,6 +17,10 @@ let cleanupInterval = null;
 // Elements
 const authScreen = document.getElementById('authScreen');
 const chatApp = document.getElementById('chatApp');
+const contactsSidebar = document.getElementById('contactsSidebar');
+const chatPanel = document.getElementById('chatPanel');
+const backToContactsBtn = document.getElementById('backToContactsBtn');
+
 const tabLogin = document.getElementById('tabLogin');
 const tabSignup = document.getElementById('tabSignup');
 const authForm = document.getElementById('authForm');
@@ -39,7 +43,6 @@ const messageForm = document.getElementById('messageForm');
 const messageInput = document.getElementById('messageInput');
 const sendMessageBtn = document.getElementById('sendMessageBtn');
 
-// Normalize phone number to digits and optional leading '+'
 function normalizePhone(raw) {
     return String(raw || '').replace(/[^\d+]/g, '').trim();
 }
@@ -47,6 +50,48 @@ function normalizePhone(raw) {
 function normalizeName(raw) {
     return String(raw || '').replace(/\s+/g, ' ').trim();
 }
+
+function isMobileView() {
+    return window.innerWidth <= 768;
+}
+
+function showContactsView() {
+    activeContactPhone = '';
+    if (isMobileView()) {
+        contactsSidebar.style.display = 'flex';
+        chatPanel.style.display = 'none';
+    } else {
+        contactsSidebar.style.display = 'flex';
+        chatPanel.style.display = 'flex';
+    }
+    backToContactsBtn.style.display = 'none';
+    renderContacts(contactSearch ? contactSearch.value.trim() : '');
+}
+
+function showChatView() {
+    if (isMobileView()) {
+        contactsSidebar.style.display = 'none';
+        chatPanel.style.display = 'flex';
+        backToContactsBtn.style.display = 'inline-flex';
+    } else {
+        contactsSidebar.style.display = 'flex';
+        chatPanel.style.display = 'flex';
+        backToContactsBtn.style.display = 'none';
+    }
+}
+
+backToContactsBtn.addEventListener('click', () => {
+    showContactsView();
+});
+
+window.addEventListener('resize', () => {
+    if (chatApp.style.display === 'none') return;
+    if (activeContactPhone) {
+        showChatView();
+    } else {
+        showContactsView();
+    }
+});
 
 // Switch between Log In and Create Account
 tabLogin.addEventListener('click', () => {
@@ -137,6 +182,7 @@ async function enterChatApp(phone) {
     authForm.reset();
 
     await loadSavedContacts();
+    showContactsView();
     subscribeRealtime();
     startExpiryWatcher();
 }
@@ -154,6 +200,7 @@ logoutBtn.addEventListener('click', () => {
 
     messageInput.disabled = true;
     sendMessageBtn.disabled = true;
+    backToContactsBtn.style.display = 'none';
     activeChatTitle.textContent = 'Select a saved contact to start chatting';
     activeChatSubtitle.textContent = '';
     messagesFeed.innerHTML = '<div class="empty-state">Select a contact from Saved Contacts on the left or add a new one above.</div>';
@@ -251,18 +298,18 @@ function renderContacts(filterText = '') {
         const li = document.createElement('li');
         li.className = `contact-item ${c.phone === activeContactPhone ? 'active' : ''}`;
         li.innerHTML = `
-            <div class="contact-info">
-                <span class="contact-name">${escapeHtml(c.name)}</span>
-                <span class="contact-phone">${escapeHtml(c.phone)}</span>
+            <div class="contact-meta">
+                <strong class="contact-title">${escapeHtml(c.name)}</strong>
+                <small class="contact-sub">${escapeHtml(c.phone)}</small>
             </div>
-            <span class="contact-tag">Chat</span>
+            <span class="contact-tag">Open</span>
         `;
         li.addEventListener('click', () => selectContact(c.phone));
         contactsList.appendChild(li);
     });
 }
 
-// 4. Select a contact and open the conversation
+// 4. Select a contact and open the chat conversation page
 async function selectContact(phone) {
     activeContactPhone = phone;
     const found = contacts.find((c) => c.phone === phone);
@@ -272,7 +319,10 @@ async function selectContact(phone) {
     activeChatSubtitle.textContent = `${phone} • Opened messages auto-delete after 10 minutes`;
     messageInput.disabled = false;
     sendMessageBtn.disabled = false;
+    messageInput.focus();
+
     renderContacts(contactSearch ? contactSearch.value.trim() : '');
+    showChatView();
 
     await fetchConversation();
 }
@@ -346,6 +396,7 @@ messageForm.addEventListener('submit', async (e) => {
     }
 
     messageInput.value = '';
+    messageInput.focus();
     await fetchConversation();
 });
 
