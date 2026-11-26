@@ -5,9 +5,11 @@ const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_
 
 const TEN_MINUTES_MS = 10 * 60 * 1000;
 const SESSION_STORAGE_KEY = 'genz_chat_session_phone';
+const THEME_STORAGE_KEY = 'genz_chat_theme';
 
-let authMode = 'login'; // 'login' or 'signup'
+let authMode = 'login';
 let currentUserPhone = '';
+let currentUserAvatar = '';
 let activeContactPhone = '';
 let contacts = [];
 let activeMessages = [];
@@ -21,6 +23,9 @@ const contactsSidebar = document.getElementById('contactsSidebar');
 const chatPanel = document.getElementById('chatPanel');
 const backToContactsBtn = document.getElementById('backToContactsBtn');
 
+const themeToggleAuthBtn = document.getElementById('themeToggleAuthBtn');
+const themeToggleBtn = document.getElementById('themeToggleBtn');
+
 const tabLogin = document.getElementById('tabLogin');
 const tabSignup = document.getElementById('tabSignup');
 const authForm = document.getElementById('authForm');
@@ -30,12 +35,19 @@ const authSubmitBtn = document.getElementById('authSubmitBtn');
 const authHint = document.getElementById('authHint');
 
 const currentUserLabel = document.getElementById('currentUserLabel');
+const currentUserAvatarImg = document.getElementById('currentUserAvatarImg');
+const currentUserAvatarFallback = document.getElementById('currentUserAvatarFallback');
+const avatarFileInput = document.getElementById('avatarFileInput');
 const logoutBtn = document.getElementById('logoutBtn');
+
 const addContactForm = document.getElementById('addContactForm');
 const newContactNameInput = document.getElementById('newContactName');
 const newContactPhoneInput = document.getElementById('newContactPhone');
 const contactSearch = document.getElementById('contactSearch');
 const contactsList = document.getElementById('contactsList');
+
+const activeChatAvatarImg = document.getElementById('activeChatAvatarImg');
+const activeChatAvatarFallback = document.getElementById('activeChatAvatarFallback');
 const activeChatTitle = document.getElementById('activeChatTitle');
 const activeChatSubtitle = document.getElementById('activeChatSubtitle');
 const messagesFeed = document.getElementById('messagesFeed');
@@ -43,12 +55,50 @@ const messageForm = document.getElementById('messageForm');
 const messageInput = document.getElementById('messageInput');
 const sendMessageBtn = document.getElementById('sendMessageBtn');
 
+// Theme management (Dark / Light)
+function applyTheme(theme) {
+    const isLight = theme === 'light';
+    document.body.classList.toggle('theme-light', isLight);
+    document.body.classList.toggle('theme-dark', !isLight);
+    localStorage.setItem(THEME_STORAGE_KEY, isLight ? 'light' : 'dark');
+    if (themeToggleBtn) themeToggleBtn.textContent = isLight ? 'Dark' : 'Light';
+    if (themeToggleAuthBtn) themeToggleAuthBtn.textContent = isLight ? 'Dark Mode' : 'Light Mode';
+}
+
+function toggleTheme() {
+    const current = localStorage.getItem(THEME_STORAGE_KEY) || 'dark';
+    applyTheme(current === 'dark' ? 'light' : 'dark');
+}
+
+if (themeToggleBtn) themeToggleBtn.addEventListener('click', toggleTheme);
+if (themeToggleAuthBtn) themeToggleAuthBtn.addEventListener('click', toggleTheme);
+applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || 'dark');
+
 function normalizePhone(raw) {
     return String(raw || '').replace(/[^\d+]/g, '').trim();
 }
 
 function normalizeName(raw) {
     return String(raw || '').replace(/\s+/g, ' ').trim();
+}
+
+function getInitials(label) {
+    const clean = String(label || '').trim();
+    return clean ? clean.charAt(0).toUpperCase() : 'G';
+}
+
+function renderAvatarElement(imgEl, fallbackEl, avatarUrl, fallbackText) {
+    if (!imgEl || !fallbackEl) return;
+    if (avatarUrl) {
+        imgEl.src = avatarUrl;
+        imgEl.style.display = 'inline-block';
+        fallbackEl.style.display = 'none';
+    } else {
+        imgEl.removeAttribute('src');
+        imgEl.style.display = 'none';
+        fallbackEl.textContent = getInitials(fallbackText);
+        fallbackEl.style.display = 'inline-flex';
+    }
 }
 
 function isMobileView() {
@@ -60,11 +110,12 @@ function showContactsView() {
     if (isMobileView()) {
         contactsSidebar.style.display = 'flex';
         chatPanel.style.display = 'none';
+        backToContactsBtn.style.display = 'none';
     } else {
         contactsSidebar.style.display = 'flex';
         chatPanel.style.display = 'flex';
+        backToContactsBtn.style.display = 'none';
     }
-    backToContactsBtn.style.display = 'none';
     renderContacts(contactSearch ? contactSearch.value.trim() : '');
 }
 
@@ -80,9 +131,7 @@ function showChatView() {
     }
 }
 
-backToContactsBtn.addEventListener('click', () => {
-    showContactsView();
-});
+backToContactsBtn.addEventListener('click', showContactsView);
 
 window.addEventListener('resize', () => {
     if (chatApp.style.display === 'none') return;
@@ -143,11 +192,11 @@ authForm.addEventListener('submit', async (e) => {
 
             if (insertError) throw insertError;
 
-            enterChatApp(phone);
+            await enterChatApp(phone);
         } else {
             const { data: account, error: loginError } = await supabaseClient
                 .from('genz_accounts')
-                .select('phone_number, password')
+                .select('phone_number, password, avatar_url')
                 .eq('phone_number', phone)
                 .maybeSingle();
 
@@ -163,7 +212,8 @@ authForm.addEventListener('submit', async (e) => {
                 return;
             }
 
-            enterChatApp(phone);
+            currentUserAvatar = account.avatar_url || '';
+            await enterChatApp(phone);
         }
     } catch (err) {
         alert('Authentication error: ' + err.message);
@@ -171,6 +221,48 @@ authForm.addEventListener('submit', async (e) => {
         authSubmitBtn.disabled = false;
         authSubmitBtn.textContent = originalLabel;
     }
+});
+
+async function loadCurrentAccountProfile() {
+    const { data } = await supabaseClient
+        .from('genz_accounts')
+        .select('avatar_url')
+        .eq('phone_number', currentUserPhone)
+        .maybeSingle();
+
+    currentUserAvatar = data?.avatar_url || '';
+    renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, currentUserPhone);
+}
+
+// Change profile picture and save to genz_accounts
+avatarFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !currentUserPhone) return;
+
+    if (file.size > 900 * 1024) {
+        alert('Please select an image smaller than 900 KB.');
+        avatarFileInput.value = '';
+        return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+        const dataUrl = String(reader.result || '');
+        const { error } = await supabaseClient
+            .from('genz_accounts')
+            .update({ avatar_url: dataUrl })
+            .eq('phone_number', currentUserPhone);
+
+        if (error) {
+            alert('Failed to update profile picture: ' + error.message);
+            return;
+        }
+
+        currentUserAvatar = dataUrl;
+        renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, currentUserPhone);
+        await loadSavedContacts();
+    };
+    reader.readAsDataURL(file);
 });
 
 async function enterChatApp(phone) {
@@ -181,6 +273,7 @@ async function enterChatApp(phone) {
     chatApp.style.display = 'flex';
     authForm.reset();
 
+    await loadCurrentAccountProfile();
     await loadSavedContacts();
     showContactsView();
     subscribeRealtime();
@@ -194,6 +287,7 @@ logoutBtn.addEventListener('click', () => {
     if (cleanupInterval) clearInterval(cleanupInterval);
 
     currentUserPhone = '';
+    currentUserAvatar = '';
     activeContactPhone = '';
     contacts = [];
     activeMessages = [];
@@ -201,6 +295,7 @@ logoutBtn.addEventListener('click', () => {
     messageInput.disabled = true;
     sendMessageBtn.disabled = true;
     backToContactsBtn.style.display = 'none';
+    renderAvatarElement(activeChatAvatarImg, activeChatAvatarFallback, '', '?');
     activeChatTitle.textContent = 'Select a saved contact to start chatting';
     activeChatSubtitle.textContent = '';
     messagesFeed.innerHTML = '<div class="empty-state">Select a contact from Saved Contacts on the left or add a new one above.</div>';
@@ -209,7 +304,7 @@ logoutBtn.addEventListener('click', () => {
     authScreen.style.display = 'block';
 });
 
-// 3. Load permanently saved contacts (name + phone) from genz_contacts
+// 3. Load permanently saved contacts + their profile pictures
 async function loadSavedContacts() {
     const contactMap = new Map();
 
@@ -219,16 +314,35 @@ async function loadSavedContacts() {
         .eq('owner_phone', currentUserPhone)
         .order('created_at', { ascending: false });
 
+    const phones = [];
     if (!error && savedRows) {
         savedRows.forEach((row) => {
             if (row.contact_phone && row.contact_phone !== currentUserPhone && !contactMap.has(row.contact_phone)) {
                 const cleanName = normalizeName(row.contact_name);
                 contactMap.set(row.contact_phone, {
                     phone: row.contact_phone,
-                    name: cleanName || row.contact_phone
+                    name: cleanName || row.contact_phone,
+                    avatarUrl: ''
                 });
+                phones.push(row.contact_phone);
             }
         });
+    }
+
+    if (phones.length > 0) {
+        const { data: accountsData } = await supabaseClient
+            .from('genz_accounts')
+            .select('phone_number, avatar_url')
+            .in('phone_number', phones);
+
+        if (accountsData) {
+            accountsData.forEach((acc) => {
+                const item = contactMap.get(acc.phone_number);
+                if (item) {
+                    item.avatarUrl = acc.avatar_url || '';
+                }
+            });
+        }
     }
 
     contacts = Array.from(contactMap.values());
@@ -297,24 +411,33 @@ function renderContacts(filterText = '') {
     filtered.forEach((c) => {
         const li = document.createElement('li');
         li.className = `contact-item ${c.phone === activeContactPhone ? 'active' : ''}`;
+
+        const avatarHtml = c.avatarUrl
+            ? `<img src="${c.avatarUrl}" alt="${escapeHtml(c.name)}" class="contact-avatar-img">`
+            : `<span class="contact-avatar-fallback">${escapeHtml(getInitials(c.name))}</span>`;
+
         li.innerHTML = `
-            <div class="contact-meta">
-                <strong class="contact-title">${escapeHtml(c.name)}</strong>
-                <small class="contact-sub">${escapeHtml(c.phone)}</small>
+            <div class="contact-left">
+                ${avatarHtml}
+                <div class="contact-meta">
+                    <strong class="contact-title">${escapeHtml(c.name)}</strong>
+                    <small class="contact-sub">${escapeHtml(c.phone)}</small>
+                </div>
             </div>
-            <span class="contact-tag">Open</span>
+            <span class="contact-tag">Chat</span>
         `;
         li.addEventListener('click', () => selectContact(c.phone));
         contactsList.appendChild(li);
     });
 }
 
-// 4. Select a contact and open the chat conversation page
+// 4. Select a contact and open the conversation page
 async function selectContact(phone) {
     activeContactPhone = phone;
     const found = contacts.find((c) => c.phone === phone);
     const displayName = found ? found.name : phone;
 
+    renderAvatarElement(activeChatAvatarImg, activeChatAvatarFallback, found?.avatarUrl || '', displayName);
     activeChatTitle.textContent = displayName;
     activeChatSubtitle.textContent = `${phone} • Opened messages auto-delete after 10 minutes`;
     messageInput.disabled = false;
@@ -352,16 +475,23 @@ async function fetchConversation() {
             continue;
         }
 
-        // Start the 10-minute timer once the recipient opens the message
-        if (msg.receiver_phone === currentUserPhone && !msg.expires_at) {
-            const openedAtIso = new Date(now).toISOString();
-            const expiresAtIso = new Date(now + TEN_MINUTES_MS).toISOString();
+        // When current user opens/views incoming messages, mark read_at + start 10-minute self-destruct timer
+        if (msg.receiver_phone === currentUserPhone && (!msg.expires_at || !msg.read_at)) {
+            const openedAtIso = msg.opened_at || new Date(now).toISOString();
+            const expiresAtIso = msg.expires_at || new Date(now + TEN_MINUTES_MS).toISOString();
+            const readAtIso = msg.read_at || new Date(now).toISOString();
+
             msg.opened_at = openedAtIso;
             msg.expires_at = expiresAtIso;
+            msg.read_at = readAtIso;
 
             await supabaseClient
                 .from('genz_messages')
-                .update({ opened_at: openedAtIso, expires_at: expiresAtIso })
+                .update({
+                    opened_at: openedAtIso,
+                    expires_at: expiresAtIso,
+                    read_at: readAtIso
+                })
                 .eq('id', msg.id);
         }
 
@@ -385,7 +515,8 @@ messageForm.addEventListener('submit', async (e) => {
         .insert([{
             sender_phone: currentUserPhone,
             receiver_phone: activeContactPhone,
-            message_text: text
+            message_text: text,
+            delivered_at: new Date().toISOString()
         }]);
 
     sendMessageBtn.disabled = false;
@@ -446,6 +577,16 @@ async function deleteMessageById(id) {
     await supabaseClient.from('genz_messages').delete().eq('id', id);
 }
 
+function getReceiptHtml(msg) {
+    if (msg.read_at || msg.opened_at) {
+        return '<span class="receipt-ticks read" title="Read">✓✓</span>';
+    }
+    if (msg.delivered_at || msg.id) {
+        return '<span class="receipt-ticks delivered" title="Delivered">✓✓</span>';
+    }
+    return '<span class="receipt-ticks sent" title="Sent">✓</span>';
+}
+
 function renderMessages() {
     messagesFeed.innerHTML = '';
 
@@ -474,9 +615,14 @@ function renderMessages() {
             timerLabel = `Deletes in ${mins}:${String(secs).padStart(2, '0')}`;
         }
 
+        const receiptHtml = isMine ? getReceiptHtml(msg) : '';
+
         bubble.innerHTML = `
             <div>${escapeHtml(msg.message_text)}</div>
-            <span class="msg-meta">${timerLabel}</span>
+            <div class="msg-footer">
+                <span>${timerLabel}</span>
+                ${receiptHtml}
+            </div>
         `;
         messagesFeed.appendChild(bubble);
     });
