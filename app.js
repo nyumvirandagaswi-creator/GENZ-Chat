@@ -15,6 +15,7 @@ let contacts = [];
 let activeMessages = [];
 let realtimeChannel = null;
 let cleanupInterval = null;
+let presenceInterval = null;
 
 // Elements
 const authScreen = document.getElementById('authScreen');
@@ -87,6 +88,31 @@ function getInitials(label) {
     return clean ? clean.charAt(0).toUpperCase() : 'G';
 }
 
+function formatLastSeen(lastSeenIso) {
+    if (!lastSeenIso) return 'Last seen recently';
+    const dt = new Date(lastSeenIso);
+    if (Number.isNaN(dt.getTime())) return 'Last seen recently';
+
+    const now = new Date();
+    const isSameDay =
+        dt.getFullYear() === now.getFullYear() &&
+        dt.getMonth() === now.getMonth() &&
+        dt.getDate() === now.getDate();
+
+    const timeStr = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (isSameDay) {
+        return `Last seen today at ${timeStr}`;
+    }
+    const dateStr = dt.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `Last seen ${dateStr} at ${timeStr}`;
+}
+
+function getPresenceText(contact) {
+    if (!contact) return '';
+    if (contact.isOnline) return 'Online';
+    return formatLastSeen(contact.lastSeen);
+}
+
 function renderAvatarElement(imgEl, fallbackEl, avatarUrl, fallbackText) {
     if (!imgEl || !fallbackEl) return;
     if (avatarUrl) {
@@ -142,6 +168,39 @@ window.addEventListener('resize', () => {
     }
 });
 
+// Presence / Online & Last Seen tracking
+async function setOnlineStatus(isOnline) {
+    if (!currentUserPhone) return;
+    await supabaseClient
+        .from('genz_accounts')
+        .update({
+            is_online: Boolean(isOnline),
+            last_seen: new Date().toISOString()
+        })
+        .eq('phone_number', currentUserPhone);
+}
+
+function startPresenceHeartbeat() {
+    if (presenceInterval) clearInterval(presenceInterval);
+    setOnlineStatus(!document.hidden);
+
+    presenceInterval = setInterval(async () => {
+        if (!currentUserPhone) return;
+        await setOnlineStatus(!document.hidden);
+        await refreshContactsPresence();
+    }, 20000);
+}
+
+document.addEventListener('visibilitychange', () => {
+    if (!currentUserPhone) return;
+    setOnlineStatus(!document.hidden);
+});
+
+window.addEventListener('beforeunload', () => {
+    if (!currentUserPhone) return;
+    setOnlineStatus(false);
+});
+
 // Switch between Log In and Create Account
 tabLogin.addEventListener('click', () => {
     authMode = 'login';
@@ -188,7 +247,12 @@ authForm.addEventListener('submit', async (e) => {
 
             const { error: insertError } = await supabaseClient
                 .from('genz_accounts')
-                .insert([{ phone_number: phone, password }]);
+                .insert([{
+                    phone_number: phone,
+                    password,
+                    is_online: true,
+                    last_seen: new Date().toISOString()
+                }]);
 
             if (insertError) throw insertError;
 
@@ -273,18 +337,22 @@ async function enterChatApp(phone) {
     chatApp.style.display = 'flex';
     authForm.reset();
 
+    await setOnlineStatus(true);
     await loadCurrentAccountProfile();
     await loadSavedContacts();
     showContactsView();
+    startPresenceHeartbeat();
     subscribeRealtime();
     startExpiryWatcher();
 }
 
 // 2. Log Out
-logoutBtn.addEventListener('click', () => {
+logoutBtn.addEventListener('click', async () => {
+    await setOnlineStatus(false);
     localStorage.removeItem(SESSION_STORAGE_KEY);
     if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
     if (cleanupInterval) clearInterval(cleanupInterval);
+    if (presenceInterval) clearInterval(presenceInterval);
 
     currentUserPhone = '';
     currentUserAvatar = '';
@@ -304,7 +372,7 @@ logoutBtn.addEventListener('click', () => {
     authScreen.style.display = 'block';
 });
 
-// 3. Load permanently saved contacts + their profile pictures
+// 3. Load permanently saved contacts + profile pictures + online/last seen
 async function loadSavedContacts() {
     const contactMap = new Map();
 
@@ -322,7 +390,9 @@ async function loadSavedContacts() {
                 contactMap.set(row.contact_phone, {
                     phone: row.contact_phone,
                     name: cleanName || row.contact_phone,
-                    avatarUrl: ''
+                    avatarUrl: '',
+                    isOnline: false,
+                    lastSeen: null
                 });
                 phones.push(row.contact_phone);
             }
@@ -332,7 +402,7 @@ async function loadSavedContacts() {
     if (phones.length > 0) {
         const { data: accountsData } = await supabaseClient
             .from('genz_accounts')
-            .select('phone_number, avatar_url')
+            .select('phone_number, avatar_url, is_online, last_seen')
             .in('phone_number', phones);
 
         if (accountsData) {
@@ -340,6 +410,8 @@ async function loadSavedContacts() {
                 const item = contactMap.get(acc.phone_number);
                 if (item) {
                     item.avatarUrl = acc.avatar_url || '';
+                    item.isOnline = Boolean(acc.is_online);
+                    item.lastSeen = acc.last_seen || null;
                 }
             });
         }
@@ -347,6 +419,47 @@ async function loadSavedContacts() {
 
     contacts = Array.from(contactMap.values());
     renderContacts(contactSearch ? contactSearch.value.trim() : '');
+    updateActiveChatHeader();
+}
+
+async function refreshContactsPresence() {
+    if (!contacts.length) return;
+    const phones = contacts.map((c) => c.phone);
+    const { data: accountsData } = await supabaseClient
+        .from('genz_accounts')
+        .select('phone_number, avatar_url, is_online, last_seen')
+        .in('phone_number', phones);
+
+    if (!accountsData) return;
+
+    const map = new Map(accountsData.map((a) => [a.phone_number, a]));
+    contacts = contacts.map((c) => {
+        const acc = map.get(c.phone);
+        if (!acc) return c;
+        return {
+            ...c,
+            avatarUrl: acc.avatar_url || c.avatarUrl,
+            isOnline: Boolean(acc.is_online),
+            lastSeen: acc.last_seen || c.lastSeen
+        };
+    });
+
+    renderContacts(contactSearch ? contactSearch.value.trim() : '');
+    updateActiveChatHeader();
+    renderMessages();
+}
+
+function updateActiveChatHeader() {
+    if (!activeContactPhone) return;
+    const found = contacts.find((c) => c.phone === activeContactPhone);
+    const displayName = found ? found.name : activeContactPhone;
+    const presenceText = getPresenceText(found);
+
+    renderAvatarElement(activeChatAvatarImg, activeChatAvatarFallback, found?.avatarUrl || '', displayName);
+    activeChatTitle.textContent = displayName;
+    activeChatSubtitle.textContent = presenceText
+        ? `${activeContactPhone} • ${presenceText}`
+        : `${activeContactPhone} • Opened messages auto-delete after 10 minutes`;
 }
 
 // Save a new contact (name + phone) permanently into genz_contacts
@@ -416,15 +529,17 @@ function renderContacts(filterText = '') {
             ? `<img src="${c.avatarUrl}" alt="${escapeHtml(c.name)}" class="contact-avatar-img">`
             : `<span class="contact-avatar-fallback">${escapeHtml(getInitials(c.name))}</span>`;
 
+        const statusLabel = c.isOnline ? 'Online' : formatLastSeen(c.lastSeen);
+
         li.innerHTML = `
             <div class="contact-left">
                 ${avatarHtml}
                 <div class="contact-meta">
                     <strong class="contact-title">${escapeHtml(c.name)}</strong>
-                    <small class="contact-sub">${escapeHtml(c.phone)}</small>
+                    <small class="contact-sub">${escapeHtml(c.phone)} • ${escapeHtml(statusLabel)}</small>
                 </div>
             </div>
-            <span class="contact-tag">Chat</span>
+            <span class="contact-tag">${c.isOnline ? '●' : 'Chat'}</span>
         `;
         li.addEventListener('click', () => selectContact(c.phone));
         contactsList.appendChild(li);
@@ -434,16 +549,11 @@ function renderContacts(filterText = '') {
 // 4. Select a contact and open the conversation page
 async function selectContact(phone) {
     activeContactPhone = phone;
-    const found = contacts.find((c) => c.phone === phone);
-    const displayName = found ? found.name : phone;
-
-    renderAvatarElement(activeChatAvatarImg, activeChatAvatarFallback, found?.avatarUrl || '', displayName);
-    activeChatTitle.textContent = displayName;
-    activeChatSubtitle.textContent = `${phone} • Opened messages auto-delete after 10 minutes`;
     messageInput.disabled = false;
     sendMessageBtn.disabled = false;
     messageInput.focus();
 
+    updateActiveChatHeader();
     renderContacts(contactSearch ? contactSearch.value.trim() : '');
     showChatView();
 
@@ -531,12 +641,12 @@ messageForm.addEventListener('submit', async (e) => {
     await fetchConversation();
 });
 
-// 6. Real-time updates
+// 6. Real-time updates for messages & account presence
 function subscribeRealtime() {
     if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
 
     realtimeChannel = supabaseClient
-        .channel('genz-chat-messages-room')
+        .channel('genz-chat-live-updates')
         .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'genz_messages' },
@@ -544,6 +654,13 @@ function subscribeRealtime() {
                 if (activeContactPhone) {
                     await fetchConversation();
                 }
+            }
+        )
+        .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'genz_accounts' },
+            async () => {
+                await refreshContactsPresence();
             }
         )
         .subscribe();
@@ -578,12 +695,18 @@ async function deleteMessageById(id) {
 }
 
 function getReceiptHtml(msg) {
+    // Green double tick when recipient opened/read the message
     if (msg.read_at || msg.opened_at) {
         return '<span class="receipt-ticks read" title="Read">✓✓</span>';
     }
-    if (msg.delivered_at || msg.id) {
-        return '<span class="receipt-ticks delivered" title="Delivered">✓✓</span>';
+
+    // Grey double tick only if the recipient is currently online
+    const peer = contacts.find((c) => c.phone === msg.receiver_phone);
+    if (peer && peer.isOnline) {
+        return '<span class="receipt-ticks delivered" title="Online / Delivered">✓✓</span>';
     }
+
+    // Single tick when sent to server/database while recipient is offline
     return '<span class="receipt-ticks sent" title="Sent">✓</span>';
 }
 
