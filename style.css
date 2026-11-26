@@ -152,7 +152,6 @@ html, body {
     color: var(--text-muted);
 }
 
-/* Main App Shell: Full viewport height on desktop and mobile */
 .app-shell {
     height: 100dvh;
     min-height: 100dvh;
@@ -308,12 +307,37 @@ html, body {
 .contact-sub {
     font-size: 12px;
     color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.contact-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    flex-shrink: 0;
 }
 
 .contact-tag {
     font-size: 12px;
     color: var(--accent);
     font-weight: 600;
+}
+
+.unread-badge {
+    min-width: 20px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
 }
 
 .chat-panel {
@@ -373,7 +397,7 @@ html, body {
     border-radius: 12px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
     word-break: break-word;
 }
 
@@ -385,6 +409,29 @@ html, body {
 .msg-in {
     align-self: flex-start;
     background: var(--msg-in);
+}
+
+.msg-top-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.edit-msg-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0 2px;
+    flex-shrink: 0;
+}
+
+.edit-msg-btn:hover {
+    color: var(--text-main);
+    text-decoration: underline;
 }
 
 .msg-footer {
@@ -402,10 +449,7 @@ html, body {
     font-size: 12px;
 }
 
-.receipt-ticks.sent {
-    color: var(--tick-grey);
-}
-
+.receipt-ticks.sent,
 .receipt-ticks.delivered {
     color: var(--tick-grey);
 }
@@ -428,7 +472,6 @@ html, body {
     cursor: not-allowed;
 }
 
-/* Mobile full-screen navigation like WhatsApp */
 @media (max-width: 768px) {
     .sidebar {
         width: 100%;
