@@ -1,1 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GENZ Chat</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body>
 
+    <!-- 1. AUTH SCREEN (CREATE ACCOUNT / LOG IN WITH PHONE & PASSWORD) -->
+    <div id="authScreen" class="auth-card">
+        <div class="brand-header">
+            <div class="brand-badge">G</div>
+            <h1>GENZ Chat</h1>
+            <p>Use your Phone Number and Password only (no OTP code). Opened messages auto-delete after 10 minutes.</p>
+        </div>
+
+        <div class="auth-tabs">
+            <button type="button" id="tabLogin" class="auth-tab active">Log In</button>
+            <button type="button" id="tabSignup" class="auth-tab">Create Account</button>
+        </div>
+
+        <form id="authForm" class="auth-form">
+            <input type="tel" id="authPhone" placeholder="Phone number (e.g. 0780000000)" required>
+            <input type="password" id="authPassword" placeholder="Password" required>
+            <button type="submit" id="authSubmitBtn">Log In</button>
+        </form>
+
+        <p id="authHint" class="auth-hint">Don't have an account yet? Switch to <strong>Create Account</strong>.</p>
+    </div>
+
+    <!-- 2. MAIN CHAT APP -->
+    <div id="chatApp" class="app-shell" style="display: none;">
+        <aside class="sidebar">
+            <div class="sidebar-top">
+                <div class="user-pill">
+                    <span class="brand-dot">G</span>
+                    <div>
+                        <strong>GENZ Chat</strong>
+                        <small id="currentUserLabel"></small>
+                    </div>
+                </div>
+                <button id="logoutBtn" class="ghost-btn" type="button">Log Out</button>
+            </div>
+
+            <form id="addContactForm" class="add-contact-box">
+                <input type="tel" id="newContactPhone" placeholder="Enter contact phone number..." required>
+                <button type="submit" id="addContactBtn">+</button>
+            </form>
+
+            <div class="search-box">
+                <input type="search" id="contactSearch" placeholder="Search saved contacts...">
+            </div>
+
+            <div class="section-label">Saved Contacts</div>
+            <ul id="contactsList" class="contacts-list"></ul>
+        </aside>
+
+        <main class="chat-panel">
+            <div class="chat-header">
+                <div>
+                    <h2 id="activeChatTitle">Select a contact or add a phone number</h2>
+                    <small id="activeChatSubtitle">Contacts are saved permanently • Opened messages expire after 10 minutes</small>
+                </div>
+            </div>
+
+            <div id="messagesFeed" class="messages-feed">
+                <div class="empty-state">Select a contact on the left or add a phone number above to start chatting.</div>
+            </div>
+
+            <form id="messageForm" class="message-composer">
+                <input type="text" id="messageInput" placeholder="Type a message..." autocomplete="off" disabled required>
+                <button type="submit" id="sendMessageBtn" disabled>Send</button>
+            </form>
+        </main>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
