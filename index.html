@@ -7,10 +7,14 @@
     <link rel="stylesheet" href="style.css">
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </head>
-<body>
+<body class="theme-dark">
 
-    <!-- 1. AUTH SCREEN (CREATE ACCOUNT / LOG IN WITH PHONE & PASSWORD) -->
+    <!-- 1. AUTH SCREEN -->
     <div id="authScreen" class="auth-card">
+        <div class="top-utility-row">
+            <button type="button" id="themeToggleAuthBtn" class="ghost-btn">Light Mode</button>
+        </div>
+
         <div class="brand-header">
             <div class="brand-badge">G</div>
             <h1>GENZ Chat</h1>
@@ -36,13 +40,21 @@
         <aside id="contactsSidebar" class="sidebar">
             <div class="sidebar-top">
                 <div class="user-pill">
-                    <span class="brand-dot">G</span>
+                    <label for="avatarFileInput" class="avatar-picker" title="Change profile picture">
+                        <img id="currentUserAvatarImg" class="avatar-img" style="display: none;" alt="Profile picture">
+                        <span id="currentUserAvatarFallback" class="brand-dot">G</span>
+                    </label>
+                    <input type="file" id="avatarFileInput" accept="image/*" style="display: none;">
                     <div>
                         <strong>GENZ Chat</strong>
                         <small id="currentUserLabel"></small>
                     </div>
                 </div>
-                <button id="logoutBtn" class="ghost-btn" type="button">Log Out</button>
+
+                <div class="sidebar-actions">
+                    <button id="themeToggleBtn" class="ghost-btn" type="button">Light</button>
+                    <button id="logoutBtn" class="ghost-btn" type="button">Log Out</button>
+                </div>
             </div>
 
             <form id="addContactForm" class="add-contact-box">
@@ -62,9 +74,13 @@
         <main id="chatPanel" class="chat-panel">
             <div class="chat-header">
                 <button id="backToContactsBtn" class="ghost-btn back-btn" type="button" style="display: none;">← Contacts</button>
-                <div>
-                    <h2 id="activeChatTitle">Select a contact or add a phone number</h2>
-                    <small id="activeChatSubtitle">Contacts are saved permanently • Opened messages expire after 10 minutes</small>
+                <div class="chat-peer-info">
+                    <img id="activeChatAvatarImg" class="peer-avatar-img" style="display: none;" alt="Contact avatar">
+                    <span id="activeChatAvatarFallback" class="peer-avatar-fallback">?</span>
+                    <div>
+                        <h2 id="activeChatTitle">Select a contact or add a phone number</h2>
+                        <small id="activeChatSubtitle">Contacts are saved permanently • Opened messages expire after 10 minutes</small>
+                    </div>
                 </div>
             </div>
 
