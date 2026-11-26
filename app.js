@@ -14,6 +14,7 @@ let activeContactPhone = '';
 let contacts = [];
 let activeMessages = [];
 let playedNotificationIds = new Set();
+let totalUnreadCount = 0;
 let realtimeChannel = null;
 let cleanupInterval = null;
 let presenceInterval = null;
@@ -58,7 +59,6 @@ const messageForm = document.getElementById('messageForm');
 const messageInput = document.getElementById('messageInput');
 const sendMessageBtn = document.getElementById('sendMessageBtn');
 
-// Notification sound using Web Audio API
 function playNotificationSound() {
     try {
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -81,12 +81,31 @@ function playNotificationSound() {
         gain.connect(audioCtx.destination);
         osc.start();
         osc.stop(audioCtx.currentTime + 0.2);
-    } catch (_) {
-        // Ignore browser autoplay restrictions before user gesture
+    } catch (_) {}
+}
+
+function updatePageTitleBadge(unreadTotal) {
+    totalUnreadCount = unreadTotal;
+    document.title = unreadTotal > 0 ? `(${unreadTotal}) GENZ Chat` : 'GENZ Chat';
+}
+
+async function triggerIncomingAlert(senderPhone, messageText) {
+    playNotificationSound();
+
+    if ('Notification' in window) {
+        if (Notification.permission === 'default') {
+            await Notification.requestPermission();
+        }
+        if (Notification.permission === 'granted' && (document.hidden || activeContactPhone !== senderPhone)) {
+            const peer = contacts.find((c) => c.phone === senderPhone);
+            const title = peer ? peer.name : senderPhone;
+            new Notification(`GENZ Chat • ${title}`, {
+                body: messageText
+            });
+        }
     }
 }
 
-// Theme management (Dark / Light)
 function applyTheme(theme) {
     const isLight = theme === 'light';
     document.body.classList.toggle('theme-light', isLight);
@@ -198,7 +217,6 @@ window.addEventListener('resize', () => {
     }
 });
 
-// Presence / Online & Last Seen tracking
 async function setOnlineStatus(isOnline) {
     if (!currentUserPhone) return;
     await supabaseClient
@@ -221,9 +239,13 @@ function startPresenceHeartbeat() {
     }, 20000);
 }
 
-document.addEventListener('visibilitychange', () => {
+document.addEventListener('visibilitychange', async () => {
     if (!currentUserPhone) return;
-    setOnlineStatus(!document.hidden);
+    await setOnlineStatus(!document.hidden);
+    if (!document.hidden && activeContactPhone) {
+        await fetchConversation();
+        await loadSavedContacts();
+    }
 });
 
 window.addEventListener('beforeunload', () => {
@@ -231,7 +253,6 @@ window.addEventListener('beforeunload', () => {
     setOnlineStatus(false);
 });
 
-// Switch between Log In and Create Account
 tabLogin.addEventListener('click', () => {
     authMode = 'login';
     tabLogin.classList.add('active');
@@ -248,7 +269,6 @@ tabSignup.addEventListener('click', () => {
     authHint.innerHTML = 'Create an account using your <strong>Phone Number</strong> and <strong>Password</strong>.';
 });
 
-// 1. Create Account or Log In
 authForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const phone = normalizePhone(authPhoneInput.value);
@@ -366,6 +386,10 @@ async function enterChatApp(phone) {
     chatApp.style.display = 'flex';
     authForm.reset();
 
+    if ('Notification' in window && Notification.permission === 'default') {
+        Notification.requestPermission().catch(() => {});
+    }
+
     await setOnlineStatus(true);
     await loadCurrentAccountProfile();
     await loadSavedContacts();
@@ -375,7 +399,6 @@ async function enterChatApp(phone) {
     startExpiryWatcher();
 }
 
-// 2. Log Out
 logoutBtn.addEventListener('click', async () => {
     await setOnlineStatus(false);
     localStorage.removeItem(SESSION_STORAGE_KEY);
@@ -388,6 +411,7 @@ logoutBtn.addEventListener('click', async () => {
     activeContactPhone = '';
     contacts = [];
     activeMessages = [];
+    updatePageTitleBadge(0);
 
     messageInput.disabled = true;
     sendMessageBtn.disabled = true;
@@ -401,7 +425,6 @@ logoutBtn.addEventListener('click', async () => {
     authScreen.style.display = 'block';
 });
 
-// 3. Load permanently saved contacts + avatars + online/last seen + unread count + latest chat timestamp
 async function loadSavedContacts() {
     const contactMap = new Map();
 
@@ -448,7 +471,6 @@ async function loadSavedContacts() {
         }
     }
 
-    // Fetch messages involving current user to compute unread counts and sort recent chats at top
     const { data: msgRows } = await supabaseClient
         .from('genz_messages')
         .select('id, sender_phone, receiver_phone, created_at, read_at, opened_at')
@@ -481,8 +503,7 @@ async function loadSavedContacts() {
             const isUnreadIncoming =
                 m.receiver_phone === currentUserPhone &&
                 !m.read_at &&
-                !m.opened_at &&
-                peerPhone !== activeContactPhone;
+                !m.opened_at;
 
             if (isUnreadIncoming) {
                 contact.unreadCount += 1;
@@ -490,13 +511,15 @@ async function loadSavedContacts() {
         });
     }
 
-    // Sort contacts so whoever you chatted with most recently appears at the top
     contacts = Array.from(contactMap.values()).sort((a, b) => {
         if (b.lastActivityMs !== a.lastActivityMs) {
             return b.lastActivityMs - a.lastActivityMs;
         }
         return a.name.localeCompare(b.name);
     });
+
+    const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
+    updatePageTitleBadge(sumUnread);
 
     renderContacts(contactSearch ? contactSearch.value.trim() : '');
     updateActiveChatHeader();
@@ -520,7 +543,6 @@ function updateActiveChatHeader() {
         : `${activeContactPhone} • Opened messages auto-delete after 10 minutes`;
 }
 
-// Save a new contact (name + phone) permanently into genz_contacts
 addContactForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const contactName = normalizeName(newContactNameInput ? newContactNameInput.value : '');
@@ -610,7 +632,6 @@ function renderContacts(filterText = '') {
     });
 }
 
-// 4. Select a contact and open the conversation page
 async function selectContact(phone) {
     activeContactPhone = phone;
     messageInput.disabled = false;
@@ -620,6 +641,32 @@ async function selectContact(phone) {
     updateActiveChatHeader();
     showChatView();
     await fetchConversation();
+    await loadSavedContacts();
+}
+
+// Mark a specific incoming message as read & start its 10-minute self-destruct timer
+async function markMessageAsRead(msg) {
+    if (!msg || msg.receiver_phone !== currentUserPhone) return;
+    if (msg.read_at || msg.opened_at) return;
+
+    const now = Date.now();
+    const readAtIso = new Date(now).toISOString();
+    const expiresAtIso = new Date(now + TEN_MINUTES_MS).toISOString();
+
+    msg.read_at = readAtIso;
+    msg.opened_at = readAtIso;
+    msg.expires_at = expiresAtIso;
+
+    await supabaseClient
+        .from('genz_messages')
+        .update({
+            read_at: readAtIso,
+            opened_at: readAtIso,
+            expires_at: expiresAtIso
+        })
+        .eq('id', msg.id);
+
+    renderMessages();
     await loadSavedContacts();
 }
 
@@ -647,26 +694,6 @@ async function fetchConversation() {
             await deleteMessageById(msg.id);
             continue;
         }
-
-        if (msg.receiver_phone === currentUserPhone && (!msg.expires_at || !msg.read_at)) {
-            const openedAtIso = msg.opened_at || new Date(now).toISOString();
-            const expiresAtIso = msg.expires_at || new Date(now + TEN_MINUTES_MS).toISOString();
-            const readAtIso = msg.read_at || new Date(now).toISOString();
-
-            msg.opened_at = openedAtIso;
-            msg.expires_at = expiresAtIso;
-            msg.read_at = readAtIso;
-
-            await supabaseClient
-                .from('genz_messages')
-                .update({
-                    opened_at: openedAtIso,
-                    expires_at: expiresAtIso,
-                    read_at: readAtIso
-                })
-                .eq('id', msg.id);
-        }
-
         validMessages.push(msg);
     }
 
@@ -674,7 +701,6 @@ async function fetchConversation() {
     renderMessages();
 }
 
-// 5. Send a message
 messageForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
@@ -704,7 +730,6 @@ messageForm.addEventListener('submit', async (e) => {
     await loadSavedContacts();
 });
 
-// Edit your own sent message
 async function editMessage(msg) {
     if (!msg || msg.sender_phone !== currentUserPhone) return;
     const updated = prompt('Edit your message:', msg.message_text);
@@ -730,7 +755,6 @@ async function editMessage(msg) {
     await fetchConversation();
 }
 
-// 6. Real-time updates + notification sound on new incoming messages
 function subscribeRealtime() {
     if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
 
@@ -744,7 +768,7 @@ function subscribeRealtime() {
                 if (row && row.receiver_phone === currentUserPhone) {
                     if (!playedNotificationIds.has(row.id)) {
                         playedNotificationIds.add(row.id);
-                        playNotificationSound();
+                        await triggerIncomingAlert(row.sender_phone, row.message_text || 'New message');
                     }
                 }
                 if (activeContactPhone) {
@@ -783,7 +807,6 @@ function subscribeRealtime() {
         .subscribe();
 }
 
-// 7. Check every second for messages past their 10-minute opened window
 function startExpiryWatcher() {
     if (cleanupInterval) clearInterval(cleanupInterval);
 
@@ -813,15 +836,18 @@ async function deleteMessageById(id) {
 }
 
 function getReceiptHtml(msg) {
+    // Green double tick ONLY when recipient has read/opened the message
     if (msg.read_at || msg.opened_at) {
         return '<span class="receipt-ticks read" title="Read">✓✓</span>';
     }
 
+    // Grey double tick only if the recipient is currently online
     const peer = contacts.find((c) => c.phone === msg.receiver_phone);
     if (peer && peer.isOnline) {
         return '<span class="receipt-ticks delivered" title="Online / Delivered">✓✓</span>';
     }
 
+    // Single grey tick while unread/offline
     return '<span class="receipt-ticks sent" title="Sent">✓</span>';
 }
 
@@ -842,8 +868,10 @@ function renderMessages() {
 
     activeMessages.forEach((msg) => {
         const isMine = msg.sender_phone === currentUserPhone;
+        const isUnreadIncoming = !isMine && !msg.read_at && !msg.opened_at;
+
         const bubble = document.createElement('div');
-        bubble.className = `msg-bubble ${isMine ? 'msg-out' : 'msg-in'}`;
+        bubble.className = `msg-bubble ${isMine ? 'msg-out' : 'msg-in'} ${isUnreadIncoming ? 'unread-msg' : ''}`;
 
         let timerLabel = 'Not opened yet';
         if (msg.expires_at) {
@@ -874,6 +902,23 @@ function renderMessages() {
                 editMessage(msg);
             });
             topRow.appendChild(editBtn);
+        } else if (isUnreadIncoming) {
+            const readBtn = document.createElement('button');
+            readBtn.type = 'button';
+            readBtn.className = 'mark-read-btn';
+            readBtn.textContent = 'Read';
+            readBtn.title = 'Mark as read';
+            readBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                markMessageAsRead(msg);
+            });
+            topRow.appendChild(readBtn);
+        }
+
+        if (isUnreadIncoming) {
+            bubble.addEventListener('click', () => {
+                markMessageAsRead(msg);
+            });
         }
 
         const footerDiv = document.createElement('div');
@@ -896,7 +941,6 @@ function escapeHtml(str) {
         .replace(/"/g, '&quot;');
 }
 
-// Restore active session if user has not logged out
 const savedSessionPhone = localStorage.getItem(SESSION_STORAGE_KEY);
 if (savedSessionPhone) {
     enterChatApp(savedSessionPhone);
