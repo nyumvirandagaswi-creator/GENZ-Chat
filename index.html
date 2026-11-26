@@ -33,7 +33,7 @@
 
     <!-- 2. MAIN CHAT APP -->
     <div id="chatApp" class="app-shell" style="display: none;">
-        <aside class="sidebar">
+        <aside id="contactsSidebar" class="sidebar">
             <div class="sidebar-top">
                 <div class="user-pill">
                     <span class="brand-dot">G</span>
@@ -46,7 +46,7 @@
             </div>
 
             <form id="addContactForm" class="add-contact-box">
-                <input type="text" id="newContactName" placeholder="Contact name (e.g. Alex)" autocomplete="off" required>
+                <input type="text" id="newContactName" placeholder="Contact name (e.g. Patrick)" autocomplete="off" required>
                 <input type="tel" id="newContactPhone" placeholder="Enter contact phone number..." required>
                 <button type="submit" id="addContactBtn">+</button>
             </form>
@@ -59,8 +59,9 @@
             <ul id="contactsList" class="contacts-list"></ul>
         </aside>
 
-        <main class="chat-panel">
+        <main id="chatPanel" class="chat-panel">
             <div class="chat-header">
+                <button id="backToContactsBtn" class="ghost-btn back-btn" type="button" style="display: none;">← Contacts</button>
                 <div>
                     <h2 id="activeChatTitle">Select a contact or add a phone number</h2>
                     <small id="activeChatSubtitle">Contacts are saved permanently • Opened messages expire after 10 minutes</small>
