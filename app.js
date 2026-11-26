@@ -134,7 +134,12 @@ function normalizeName(raw) {
 
 function getInitials(label) {
     const clean = String(label || '').trim();
-    return clean ? clean.charAt(0).toUpperCase() : 'G';
+    if (!clean) return 'G';
+    const firstChar = clean.charAt(0);
+    if (firstChar === '0' || /\d/.test(firstChar)) {
+        return 'G';
+    }
+    return firstChar.toUpperCase();
 }
 
 function formatLastSeen(lastSeenIso) {
@@ -148,11 +153,16 @@ function formatLastSeen(lastSeenIso) {
         dt.getMonth() === now.getMonth() &&
         dt.getDate() === now.getDate();
 
-    const timeStr = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeStr = dt.toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true
+    });
+
     if (isSameDay) {
         return `Last seen today at ${timeStr}`;
     }
-    const dateStr = dt.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const dateStr = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     return `Last seen ${dateStr} at ${timeStr}`;
 }
 
@@ -345,7 +355,7 @@ async function loadCurrentAccountProfile() {
         .maybeSingle();
 
     currentUserAvatar = data?.avatar_url || '';
-    renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, currentUserPhone);
+    renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
 }
 
 avatarFileInput.addEventListener('change', async (e) => {
@@ -372,7 +382,7 @@ avatarFileInput.addEventListener('change', async (e) => {
         }
 
         currentUserAvatar = dataUrl;
-        renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, currentUserPhone);
+        renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
         await loadSavedContacts();
     };
     reader.readAsDataURL(file);
@@ -382,6 +392,7 @@ async function enterChatApp(phone) {
     currentUserPhone = phone;
     localStorage.setItem(SESSION_STORAGE_KEY, phone);
     currentUserLabel.textContent = phone;
+    renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
     authScreen.style.display = 'none';
     chatApp.style.display = 'flex';
     authForm.reset();
@@ -502,6 +513,7 @@ async function loadSavedContacts() {
 
             const isUnreadIncoming =
                 m.receiver_phone === currentUserPhone &&
+                peerPhone !== activeContactPhone &&
                 !m.read_at &&
                 !m.opened_at;
 
@@ -610,7 +622,7 @@ function renderContacts(filterText = '') {
             : `<span class="contact-avatar-fallback">${escapeHtml(getInitials(c.name))}</span>`;
 
         const statusLabel = c.isOnline ? 'Online' : formatLastSeen(c.lastSeen);
-        const unreadBadgeHtml = c.unreadCount > 0
+        const unreadBadgeHtml = c.unreadCount > 0 && c.phone !== activeContactPhone
             ? `<span class="unread-badge">${c.unreadCount}</span>`
             : '';
 
@@ -634,44 +646,31 @@ function renderContacts(filterText = '') {
 
 async function selectContact(phone) {
     activeContactPhone = phone;
+
+    // Immediately clear unread badge for this contact in local state
+    contacts = contacts.map((c) =>
+        c.phone === phone ? { ...c, unreadCount: 0 } : c
+    );
+    const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
+    updatePageTitleBadge(sumUnread);
+
     messageInput.disabled = false;
     sendMessageBtn.disabled = false;
     messageInput.focus();
 
     updateActiveChatHeader();
+    renderContacts(contactSearch ? contactSearch.value.trim() : '');
     showChatView();
+
     await fetchConversation();
-    await loadSavedContacts();
-}
-
-// Mark a specific incoming message as read & start its 10-minute self-destruct timer
-async function markMessageAsRead(msg) {
-    if (!msg || msg.receiver_phone !== currentUserPhone) return;
-    if (msg.read_at || msg.opened_at) return;
-
-    const now = Date.now();
-    const readAtIso = new Date(now).toISOString();
-    const expiresAtIso = new Date(now + TEN_MINUTES_MS).toISOString();
-
-    msg.read_at = readAtIso;
-    msg.opened_at = readAtIso;
-    msg.expires_at = expiresAtIso;
-
-    await supabaseClient
-        .from('genz_messages')
-        .update({
-            read_at: readAtIso,
-            opened_at: readAtIso,
-            expires_at: expiresAtIso
-        })
-        .eq('id', msg.id);
-
-    renderMessages();
     await loadSavedContacts();
 }
 
 async function fetchConversation() {
     if (!activeContactPhone) return;
+
+    messageInput.disabled = false;
+    sendMessageBtn.disabled = false;
 
     const { data, error } = await supabaseClient
         .from('genz_messages')
@@ -694,6 +693,27 @@ async function fetchConversation() {
             await deleteMessageById(msg.id);
             continue;
         }
+
+        // When current user opens/views the chat, mark incoming messages as read & start 10-minute timer
+        if (msg.receiver_phone === currentUserPhone && !document.hidden && (!msg.expires_at || !msg.read_at)) {
+            const openedAtIso = msg.opened_at || new Date(now).toISOString();
+            const expiresAtIso = msg.expires_at || new Date(now + TEN_MINUTES_MS).toISOString();
+            const readAtIso = msg.read_at || new Date(now).toISOString();
+
+            msg.opened_at = openedAtIso;
+            msg.expires_at = expiresAtIso;
+            msg.read_at = readAtIso;
+
+            await supabaseClient
+                .from('genz_messages')
+                .update({
+                    opened_at: openedAtIso,
+                    expires_at: expiresAtIso,
+                    read_at: readAtIso
+                })
+                .eq('id', msg.id);
+        }
+
         validMessages.push(msg);
     }
 
@@ -718,6 +738,7 @@ messageForm.addEventListener('submit', async (e) => {
         }]);
 
     sendMessageBtn.disabled = false;
+    messageInput.disabled = false;
 
     if (error) {
         alert('Failed to send message: ' + error.message);
@@ -836,18 +857,18 @@ async function deleteMessageById(id) {
 }
 
 function getReceiptHtml(msg) {
-    // Green double tick ONLY when recipient has read/opened the message
+    // Green double tick when recipient has read/opened the message
     if (msg.read_at || msg.opened_at) {
         return '<span class="receipt-ticks read" title="Read">✓✓</span>';
     }
 
-    // Grey double tick only if the recipient is currently online
+    // Grey double tick when recipient is currently online
     const peer = contacts.find((c) => c.phone === msg.receiver_phone);
     if (peer && peer.isOnline) {
         return '<span class="receipt-ticks delivered" title="Online / Delivered">✓✓</span>';
     }
 
-    // Single grey tick while unread/offline
+    // Single grey tick while recipient is offline / not opened yet
     return '<span class="receipt-ticks sent" title="Sent">✓</span>';
 }
 
@@ -868,10 +889,8 @@ function renderMessages() {
 
     activeMessages.forEach((msg) => {
         const isMine = msg.sender_phone === currentUserPhone;
-        const isUnreadIncoming = !isMine && !msg.read_at && !msg.opened_at;
-
         const bubble = document.createElement('div');
-        bubble.className = `msg-bubble ${isMine ? 'msg-out' : 'msg-in'} ${isUnreadIncoming ? 'unread-msg' : ''}`;
+        bubble.className = `msg-bubble ${isMine ? 'msg-out' : 'msg-in'}`;
 
         let timerLabel = 'Not opened yet';
         if (msg.expires_at) {
@@ -888,6 +907,7 @@ function renderMessages() {
         topRow.className = 'msg-top-row';
 
         const textSpan = document.createElement('div');
+        textSpan.className = 'msg-text';
         textSpan.textContent = msg.message_text;
         topRow.appendChild(textSpan);
 
@@ -902,23 +922,6 @@ function renderMessages() {
                 editMessage(msg);
             });
             topRow.appendChild(editBtn);
-        } else if (isUnreadIncoming) {
-            const readBtn = document.createElement('button');
-            readBtn.type = 'button';
-            readBtn.className = 'mark-read-btn';
-            readBtn.textContent = 'Read';
-            readBtn.title = 'Mark as read';
-            readBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                markMessageAsRead(msg);
-            });
-            topRow.appendChild(readBtn);
-        }
-
-        if (isUnreadIncoming) {
-            bubble.addEventListener('click', () => {
-                markMessageAsRead(msg);
-            });
         }
 
         const footerDiv = document.createElement('div');
