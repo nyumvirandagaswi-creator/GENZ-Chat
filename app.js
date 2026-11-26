@@ -28,6 +28,7 @@ const authHint = document.getElementById('authHint');
 const currentUserLabel = document.getElementById('currentUserLabel');
 const logoutBtn = document.getElementById('logoutBtn');
 const addContactForm = document.getElementById('addContactForm');
+const newContactNameInput = document.getElementById('newContactName');
 const newContactPhoneInput = document.getElementById('newContactPhone');
 const contactSearch = document.getElementById('contactSearch');
 const contactsList = document.getElementById('contactsList');
@@ -41,6 +42,10 @@ const sendMessageBtn = document.getElementById('sendMessageBtn');
 // Normalize phone number to digits and optional leading '+'
 function normalizePhone(raw) {
     return String(raw || '').replace(/[^\d+]/g, '').trim();
+}
+
+function normalizeName(raw) {
+    return String(raw || '').replace(/\s+/g, ' ').trim();
 }
 
 // Switch between Log In and Create Account
@@ -149,38 +154,44 @@ logoutBtn.addEventListener('click', () => {
 
     messageInput.disabled = true;
     sendMessageBtn.disabled = true;
-    activeChatTitle.textContent = 'Select a contact or add a phone number';
-    messagesFeed.innerHTML = '<div class="empty-state">Select a contact on the left or add a phone number above to start chatting.</div>';
+    activeChatTitle.textContent = 'Select a saved contact to start chatting';
+    activeChatSubtitle.textContent = '';
+    messagesFeed.innerHTML = '<div class="empty-state">Select a contact from Saved Contacts on the left or add a new one above.</div>';
 
     chatApp.style.display = 'none';
     authScreen.style.display = 'block';
 });
 
-// 3. Load permanently saved contacts from genz_contacts
+// 3. Load permanently saved contacts (name + phone) from genz_contacts
 async function loadSavedContacts() {
-    const phoneSet = new Set();
+    const contactMap = new Map();
 
     const { data: savedRows, error } = await supabaseClient
         .from('genz_contacts')
-        .select('contact_phone')
+        .select('contact_phone, contact_name')
         .eq('owner_phone', currentUserPhone)
         .order('created_at', { ascending: false });
 
     if (!error && savedRows) {
         savedRows.forEach((row) => {
-            if (row.contact_phone && row.contact_phone !== currentUserPhone) {
-                phoneSet.add(row.contact_phone);
+            if (row.contact_phone && row.contact_phone !== currentUserPhone && !contactMap.has(row.contact_phone)) {
+                const cleanName = normalizeName(row.contact_name);
+                contactMap.set(row.contact_phone, {
+                    phone: row.contact_phone,
+                    name: cleanName || row.contact_phone
+                });
             }
         });
     }
 
-    contacts = Array.from(phoneSet).map((phone) => ({ phone }));
-    renderContacts(contactSearch.value.trim());
+    contacts = Array.from(contactMap.values());
+    renderContacts(contactSearch ? contactSearch.value.trim() : '');
 }
 
-// Save a new contact permanently into genz_contacts
+// Save a new contact (name + phone) permanently into genz_contacts
 addContactForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const contactName = normalizeName(newContactNameInput ? newContactNameInput.value : '');
     const contactPhone = normalizePhone(newContactPhoneInput.value);
 
     if (!contactPhone) return;
@@ -190,37 +201,49 @@ addContactForm.addEventListener('submit', async (e) => {
     }
 
     const addBtn = document.getElementById('addContactBtn');
-    addBtn.disabled = true;
+    if (addBtn) addBtn.disabled = true;
 
     const { error } = await supabaseClient
         .from('genz_contacts')
         .upsert(
-            [{ owner_phone: currentUserPhone, contact_phone: contactPhone }],
-            { onConflict: 'owner_phone,contact_phone', ignoreDuplicates: true }
+            [{
+                owner_phone: currentUserPhone,
+                contact_phone: contactPhone,
+                contact_name: contactName || contactPhone
+            }],
+            { onConflict: 'owner_phone,contact_phone' }
         );
 
-    addBtn.disabled = false;
+    if (addBtn) addBtn.disabled = false;
 
     if (error) {
         alert('Failed to save contact: ' + error.message);
         return;
     }
 
+    if (newContactNameInput) newContactNameInput.value = '';
     newContactPhoneInput.value = '';
     await loadSavedContacts();
     await selectContact(contactPhone);
 });
 
-contactSearch.addEventListener('input', (e) => {
-    renderContacts(e.target.value.trim());
-});
+if (contactSearch) {
+    contactSearch.addEventListener('input', (e) => {
+        renderContacts(e.target.value.trim());
+    });
+}
 
 function renderContacts(filterText = '') {
     contactsList.innerHTML = '';
-    const filtered = contacts.filter((c) => c.phone.includes(filterText));
+    const query = filterText.toLowerCase();
+
+    const filtered = contacts.filter((c) =>
+        c.phone.toLowerCase().includes(query) ||
+        c.name.toLowerCase().includes(query)
+    );
 
     if (filtered.length === 0) {
-        contactsList.innerHTML = '<li class="contact-item"><span class="contact-tag">No saved contacts yet. Add a number above.</span></li>';
+        contactsList.innerHTML = '<li class="contact-item"><span class="contact-tag">No saved contacts yet. Add a name and number above.</span></li>';
         return;
     }
 
@@ -228,22 +251,28 @@ function renderContacts(filterText = '') {
         const li = document.createElement('li');
         li.className = `contact-item ${c.phone === activeContactPhone ? 'active' : ''}`;
         li.innerHTML = `
-            <span class="contact-phone">${escapeHtml(c.phone)}</span>
-            <span class="contact-tag">Saved contact</span>
+            <div class="contact-info">
+                <span class="contact-name">${escapeHtml(c.name)}</span>
+                <span class="contact-phone">${escapeHtml(c.phone)}</span>
+            </div>
+            <span class="contact-tag">Chat</span>
         `;
         li.addEventListener('click', () => selectContact(c.phone));
         contactsList.appendChild(li);
     });
 }
 
-// 4. Select a contact and handle 10-minute expiration after opening
+// 4. Select a contact and open the conversation
 async function selectContact(phone) {
     activeContactPhone = phone;
-    activeChatTitle.textContent = phone;
-    activeChatSubtitle.textContent = 'Permanently saved contact • Opened messages auto-delete after 10 minutes';
+    const found = contacts.find((c) => c.phone === phone);
+    const displayName = found ? found.name : phone;
+
+    activeChatTitle.textContent = displayName;
+    activeChatSubtitle.textContent = `${phone} • Opened messages auto-delete after 10 minutes`;
     messageInput.disabled = false;
     sendMessageBtn.disabled = false;
-    renderContacts(contactSearch.value.trim());
+    renderContacts(contactSearch ? contactSearch.value.trim() : '');
 
     await fetchConversation();
 }
@@ -370,7 +399,7 @@ function renderMessages() {
     messagesFeed.innerHTML = '';
 
     if (!activeContactPhone) {
-        messagesFeed.innerHTML = '<div class="empty-state">Select a contact on the left or add a phone number above to start chatting.</div>';
+        messagesFeed.innerHTML = '<div class="empty-state">Select a contact from Saved Contacts on the left or add a new one above.</div>';
         return;
     }
 
