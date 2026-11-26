@@ -1,0 +1,419 @@
+const SUPABASE_URL = 'https://wuxljhpekcboqhrllsnf.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_dA41ClJo3HhpwwvF6efB9w_GwL3Td_4';
+
+const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+const SESSION_STORAGE_KEY = 'genz_chat_session_phone';
+
+let authMode = 'login'; // 'login' or 'signup'
+let currentUserPhone = '';
+let activeContactPhone = '';
+let contacts = [];
+let activeMessages = [];
+let realtimeChannel = null;
+let cleanupInterval = null;
+
+// Elements
+const authScreen = document.getElementById('authScreen');
+const chatApp = document.getElementById('chatApp');
+const tabLogin = document.getElementById('tabLogin');
+const tabSignup = document.getElementById('tabSignup');
+const authForm = document.getElementById('authForm');
+const authPhoneInput = document.getElementById('authPhone');
+const authPasswordInput = document.getElementById('authPassword');
+const authSubmitBtn = document.getElementById('authSubmitBtn');
+const authHint = document.getElementById('authHint');
+
+const currentUserLabel = document.getElementById('currentUserLabel');
+const logoutBtn = document.getElementById('logoutBtn');
+const addContactForm = document.getElementById('addContactForm');
+const newContactPhoneInput = document.getElementById('newContactPhone');
+const contactSearch = document.getElementById('contactSearch');
+const contactsList = document.getElementById('contactsList');
+const activeChatTitle = document.getElementById('activeChatTitle');
+const activeChatSubtitle = document.getElementById('activeChatSubtitle');
+const messagesFeed = document.getElementById('messagesFeed');
+const messageForm = document.getElementById('messageForm');
+const messageInput = document.getElementById('messageInput');
+const sendMessageBtn = document.getElementById('sendMessageBtn');
+
+// Normalize phone number to digits and optional leading '+'
+function normalizePhone(raw) {
+    return String(raw || '').replace(/[^\d+]/g, '').trim();
+}
+
+// Switch between Log In and Create Account
+tabLogin.addEventListener('click', () => {
+    authMode = 'login';
+    tabLogin.classList.add('active');
+    tabSignup.classList.remove('active');
+    authSubmitBtn.textContent = 'Log In';
+    authHint.innerHTML = "Don't have an account yet? Switch to <strong>Create Account</strong>.";
+});
+
+tabSignup.addEventListener('click', () => {
+    authMode = 'signup';
+    tabSignup.classList.add('active');
+    tabLogin.classList.remove('active');
+    authSubmitBtn.textContent = 'Create Account';
+    authHint.innerHTML = 'Create an account using your <strong>Phone Number</strong> and <strong>Password</strong>.';
+});
+
+// 1. Create Account or Log In
+authForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const phone = normalizePhone(authPhoneInput.value);
+    const password = authPasswordInput.value;
+
+    if (!phone || !password) return;
+
+    authSubmitBtn.disabled = true;
+    const originalLabel = authSubmitBtn.textContent;
+    authSubmitBtn.textContent = 'Please wait...';
+
+    try {
+        if (authMode === 'signup') {
+            const { data: existing, error: checkError } = await supabaseClient
+                .from('genz_accounts')
+                .select('phone_number')
+                .eq('phone_number', phone)
+                .maybeSingle();
+
+            if (checkError) throw checkError;
+
+            if (existing) {
+                alert('This phone number already has an account. Please use Log In.');
+                return;
+            }
+
+            const { error: insertError } = await supabaseClient
+                .from('genz_accounts')
+                .insert([{ phone_number: phone, password }]);
+
+            if (insertError) throw insertError;
+
+            enterChatApp(phone);
+        } else {
+            const { data: account, error: loginError } = await supabaseClient
+                .from('genz_accounts')
+                .select('phone_number, password')
+                .eq('phone_number', phone)
+                .maybeSingle();
+
+            if (loginError) throw loginError;
+
+            if (!account) {
+                alert('No account found for this phone number. Please click Create Account.');
+                return;
+            }
+
+            if (account.password !== password) {
+                alert('Incorrect password. Please try again.');
+                return;
+            }
+
+            enterChatApp(phone);
+        }
+    } catch (err) {
+        alert('Authentication error: ' + err.message);
+    } finally {
+        authSubmitBtn.disabled = false;
+        authSubmitBtn.textContent = originalLabel;
+    }
+});
+
+async function enterChatApp(phone) {
+    currentUserPhone = phone;
+    localStorage.setItem(SESSION_STORAGE_KEY, phone);
+    currentUserLabel.textContent = phone;
+    authScreen.style.display = 'none';
+    chatApp.style.display = 'flex';
+    authForm.reset();
+
+    await loadSavedContacts();
+    subscribeRealtime();
+    startExpiryWatcher();
+}
+
+// 2. Log Out
+logoutBtn.addEventListener('click', () => {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+    if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
+    if (cleanupInterval) clearInterval(cleanupInterval);
+
+    currentUserPhone = '';
+    activeContactPhone = '';
+    contacts = [];
+    activeMessages = [];
+
+    messageInput.disabled = true;
+    sendMessageBtn.disabled = true;
+    activeChatTitle.textContent = 'Select a contact or add a phone number';
+    messagesFeed.innerHTML = '<div class="empty-state">Select a contact on the left or add a phone number above to start chatting.</div>';
+
+    chatApp.style.display = 'none';
+    authScreen.style.display = 'block';
+});
+
+// 3. Load permanently saved contacts from genz_contacts
+async function loadSavedContacts() {
+    const phoneSet = new Set();
+
+    const { data: savedRows, error } = await supabaseClient
+        .from('genz_contacts')
+        .select('contact_phone')
+        .eq('owner_phone', currentUserPhone)
+        .order('created_at', { ascending: false });
+
+    if (!error && savedRows) {
+        savedRows.forEach((row) => {
+            if (row.contact_phone && row.contact_phone !== currentUserPhone) {
+                phoneSet.add(row.contact_phone);
+            }
+        });
+    }
+
+    contacts = Array.from(phoneSet).map((phone) => ({ phone }));
+    renderContacts(contactSearch.value.trim());
+}
+
+// Save a new contact permanently into genz_contacts
+addContactForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const contactPhone = normalizePhone(newContactPhoneInput.value);
+
+    if (!contactPhone) return;
+    if (contactPhone === currentUserPhone) {
+        alert('You cannot add your own phone number as a contact.');
+        return;
+    }
+
+    const addBtn = document.getElementById('addContactBtn');
+    addBtn.disabled = true;
+
+    const { error } = await supabaseClient
+        .from('genz_contacts')
+        .upsert(
+            [{ owner_phone: currentUserPhone, contact_phone: contactPhone }],
+            { onConflict: 'owner_phone,contact_phone', ignoreDuplicates: true }
+        );
+
+    addBtn.disabled = false;
+
+    if (error) {
+        alert('Failed to save contact: ' + error.message);
+        return;
+    }
+
+    newContactPhoneInput.value = '';
+    await loadSavedContacts();
+    await selectContact(contactPhone);
+});
+
+contactSearch.addEventListener('input', (e) => {
+    renderContacts(e.target.value.trim());
+});
+
+function renderContacts(filterText = '') {
+    contactsList.innerHTML = '';
+    const filtered = contacts.filter((c) => c.phone.includes(filterText));
+
+    if (filtered.length === 0) {
+        contactsList.innerHTML = '<li class="contact-item"><span class="contact-tag">No saved contacts yet. Add a number above.</span></li>';
+        return;
+    }
+
+    filtered.forEach((c) => {
+        const li = document.createElement('li');
+        li.className = `contact-item ${c.phone === activeContactPhone ? 'active' : ''}`;
+        li.innerHTML = `
+            <span class="contact-phone">${escapeHtml(c.phone)}</span>
+            <span class="contact-tag">Saved contact</span>
+        `;
+        li.addEventListener('click', () => selectContact(c.phone));
+        contactsList.appendChild(li);
+    });
+}
+
+// 4. Select a contact and handle 10-minute expiration after opening
+async function selectContact(phone) {
+    activeContactPhone = phone;
+    activeChatTitle.textContent = phone;
+    activeChatSubtitle.textContent = 'Permanently saved contact • Opened messages auto-delete after 10 minutes';
+    messageInput.disabled = false;
+    sendMessageBtn.disabled = false;
+    renderContacts(contactSearch.value.trim());
+
+    await fetchConversation();
+}
+
+async function fetchConversation() {
+    if (!activeContactPhone) return;
+
+    const { data, error } = await supabaseClient
+        .from('genz_messages')
+        .select('*')
+        .or(
+            `and(sender_phone.eq.${currentUserPhone},receiver_phone.eq.${activeContactPhone}),and(sender_phone.eq.${activeContactPhone},receiver_phone.eq.${currentUserPhone})`
+        )
+        .order('created_at', { ascending: true });
+
+    if (error) {
+        console.error(error.message);
+        return;
+    }
+
+    const now = Date.now();
+    const validMessages = [];
+
+    for (const msg of (data || [])) {
+        if (msg.expires_at && new Date(msg.expires_at).getTime() <= now) {
+            await deleteMessageById(msg.id);
+            continue;
+        }
+
+        // Start the 10-minute timer once the recipient opens the message
+        if (msg.receiver_phone === currentUserPhone && !msg.expires_at) {
+            const openedAtIso = new Date(now).toISOString();
+            const expiresAtIso = new Date(now + TEN_MINUTES_MS).toISOString();
+            msg.opened_at = openedAtIso;
+            msg.expires_at = expiresAtIso;
+
+            await supabaseClient
+                .from('genz_messages')
+                .update({ opened_at: openedAtIso, expires_at: expiresAtIso })
+                .eq('id', msg.id);
+        }
+
+        validMessages.push(msg);
+    }
+
+    activeMessages = validMessages;
+    renderMessages();
+}
+
+// 5. Send a message
+messageForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = messageInput.value.trim();
+    if (!text || !activeContactPhone) return;
+
+    sendMessageBtn.disabled = true;
+
+    const { error } = await supabaseClient
+        .from('genz_messages')
+        .insert([{
+            sender_phone: currentUserPhone,
+            receiver_phone: activeContactPhone,
+            message_text: text
+        }]);
+
+    sendMessageBtn.disabled = false;
+
+    if (error) {
+        alert('Failed to send message: ' + error.message);
+        return;
+    }
+
+    messageInput.value = '';
+    await fetchConversation();
+});
+
+// 6. Real-time updates
+function subscribeRealtime() {
+    if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
+
+    realtimeChannel = supabaseClient
+        .channel('genz-chat-messages-room')
+        .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'genz_messages' },
+            async () => {
+                if (activeContactPhone) {
+                    await fetchConversation();
+                }
+            }
+        )
+        .subscribe();
+}
+
+// 7. Check every second for messages past their 10-minute opened window
+function startExpiryWatcher() {
+    if (cleanupInterval) clearInterval(cleanupInterval);
+
+    cleanupInterval = setInterval(async () => {
+        if (!activeMessages.length) return;
+        const now = Date.now();
+        let changed = false;
+
+        for (const msg of activeMessages) {
+            if (msg.expires_at && new Date(msg.expires_at).getTime() <= now) {
+                await deleteMessageById(msg.id);
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            await fetchConversation();
+        } else {
+            renderMessages();
+        }
+    }, 1000);
+}
+
+async function deleteMessageById(id) {
+    await supabaseClient.from('genz_messages').delete().eq('id', id);
+}
+
+function renderMessages() {
+    messagesFeed.innerHTML = '';
+
+    if (!activeContactPhone) {
+        messagesFeed.innerHTML = '<div class="empty-state">Select a contact on the left or add a phone number above to start chatting.</div>';
+        return;
+    }
+
+    if (activeMessages.length === 0) {
+        messagesFeed.innerHTML = '<div class="empty-state">No messages yet. Start the conversation.</div>';
+        return;
+    }
+
+    const now = Date.now();
+
+    activeMessages.forEach((msg) => {
+        const isMine = msg.sender_phone === currentUserPhone;
+        const bubble = document.createElement('div');
+        bubble.className = `msg-bubble ${isMine ? 'msg-out' : 'msg-in'}`;
+
+        let timerLabel = 'Not opened yet';
+        if (msg.expires_at) {
+            const remainingSec = Math.max(0, Math.ceil((new Date(msg.expires_at).getTime() - now) / 1000));
+            const mins = Math.floor(remainingSec / 60);
+            const secs = remainingSec % 60;
+            timerLabel = `Deletes in ${mins}:${String(secs).padStart(2, '0')}`;
+        }
+
+        bubble.innerHTML = `
+            <div>${escapeHtml(msg.message_text)}</div>
+            <span class="msg-meta">${timerLabel}</span>
+        `;
+        messagesFeed.appendChild(bubble);
+    });
+
+    messagesFeed.scrollTop = messagesFeed.scrollHeight;
+}
+
+function escapeHtml(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+// Restore active session if user has not logged out
+const savedSessionPhone = localStorage.getItem(SESSION_STORAGE_KEY);
+if (savedSessionPhone) {
+    enterChatApp(savedSessionPhone);
+}
