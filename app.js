@@ -21,12 +21,28 @@ let activeContactPhone = '';
 let contacts = [];
 let activeMessages = [];
 let playedNotificationIds = new Set();
+let handledSignalIds = new Set();
 let totalUnreadCount = 0;
 let realtimeChannel = null;
 let cleanupInterval = null;
 let presenceInterval = null;
+let ringInterval = null;
 let audioCtx = null;
 let deferredInstallPrompt = null;
+
+// Voice & Call state
+let mediaRecorder = null;
+let audioChunks = [];
+let isRecordingVoice = false;
+let peerConnection = null;
+let localStream = null;
+let remoteAudioEl = null;
+let pendingIncomingCall = null;
+let activeCallPeerPhone = '';
+
+const RTC_CONFIG = {
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+};
 
 // Elements
 const authScreen = document.getElementById('authScreen');
@@ -64,8 +80,17 @@ const activeChatAvatarImg = document.getElementById('activeChatAvatarImg');
 const activeChatAvatarFallback = document.getElementById('activeChatAvatarFallback');
 const activeChatTitle = document.getElementById('activeChatTitle');
 const activeChatSubtitle = document.getElementById('activeChatSubtitle');
+const callContactBtn = document.getElementById('callContactBtn');
+const callBanner = document.getElementById('callBanner');
+const callStatusText = document.getElementById('callStatusText');
+const acceptCallBtn = document.getElementById('acceptCallBtn');
+const hangupCallBtn = document.getElementById('hangupCallBtn');
+
 const messagesFeed = document.getElementById('messagesFeed');
 const messageForm = document.getElementById('messageForm');
+const attachmentFileInput = document.getElementById('attachmentFileInput');
+const attachBtn = document.getElementById('attachBtn');
+const voiceRecordBtn = document.getElementById('voiceRecordBtn');
 const messageInput = document.getElementById('messageInput');
 const sendMessageBtn = document.getElementById('sendMessageBtn');
 
@@ -142,7 +167,7 @@ function playNotificationSound() {
         osc.frequency.setValueAtTime(1046, now + 0.11);
         osc.frequency.exponentialRampToValueAtTime(740, now + 0.28);
 
-        gain.gain.setValueAtTime(0.11, now);
+        gain.gain.setValueAtTime(0.12, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
 
         osc.connect(gain);
@@ -150,6 +175,50 @@ function playNotificationSound() {
         osc.start(now);
         osc.stop(now + 0.3);
     } catch (_) {}
+}
+
+function playRingToneOnce() {
+    try {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) return;
+        if (!audioCtx) audioCtx = new AudioContextClass();
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+
+        const now = audioCtx.currentTime;
+        const osc1 = audioCtx.createOscillator();
+        const osc2 = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+
+        osc1.type = 'sine';
+        osc2.type = 'sine';
+        osc1.frequency.setValueAtTime(440, now);
+        osc2.frequency.setValueAtTime(480, now);
+
+        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+
+        osc1.connect(gain);
+        osc2.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        osc1.start(now);
+        osc2.start(now);
+        osc1.stop(now + 0.65);
+        osc2.stop(now + 0.65);
+    } catch (_) {}
+}
+
+function startRinging() {
+    stopRinging();
+    playRingToneOnce();
+    ringInterval = setInterval(playRingToneOnce, 1600);
+}
+
+function stopRinging() {
+    if (ringInterval) {
+        clearInterval(ringInterval);
+        ringInterval = null;
+    }
 }
 
 function updatePageTitleBadge(unreadTotal) {
@@ -218,6 +287,13 @@ function getInitials(label) {
         return 'G';
     }
     return firstChar.toUpperCase();
+}
+
+function isRecentPresence(lastSeenIso) {
+    if (!lastSeenIso) return false;
+    const dt = new Date(lastSeenIso).getTime();
+    if (Number.isNaN(dt)) return false;
+    return (Date.now() - dt) <= 55000;
 }
 
 function formatLastSeen(lastSeenIso) {
@@ -293,7 +369,39 @@ function compressAvatarFile(file) {
         reader.onerror = reject;
         reader.readAsDataURL(file);
     });
-}function isMobileView() {
+}
+
+function compressAttachmentImage(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const img = new Image();
+            img.onload = () => {
+                const maxDim = 900;
+                let width = img.width;
+                let height = img.height;
+                if (width > height && width > maxDim) {
+                    height = Math.round((height * maxDim) / width);
+                    width = maxDim;
+                } else if (height >= width && height > maxDim) {
+                    width = Math.round((width * maxDim) / height);
+                    height = maxDim;
+                }
+                const canvas = document.createElement('canvas');
+                canvas.width = width;
+                canvas.height = height;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(img, 0, 0, width, height);
+                resolve(canvas.toDataURL('image/jpeg', 0.75));
+            };
+            img.onerror = reject;
+            img.src = String(reader.result || '');
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+    });
+}
+function isMobileView() {
     return window.innerWidth <= 768;
 }
 
@@ -308,6 +416,7 @@ function showContactsView() {
         chatPanel.style.display = 'flex';
         backToContactsBtn.style.display = 'none';
     }
+    updateComposerAndCallState();
     renderContacts(contactSearch ? contactSearch.value.trim() : '');
 }
 
@@ -321,6 +430,16 @@ function showChatView() {
         chatPanel.style.display = 'flex';
         backToContactsBtn.style.display = 'none';
     }
+    updateComposerAndCallState();
+}
+
+function updateComposerAndCallState() {
+    const enabled = Boolean(activeContactPhone);
+    messageInput.disabled = !enabled;
+    sendMessageBtn.disabled = !enabled;
+    attachBtn.disabled = !enabled;
+    voiceRecordBtn.disabled = !enabled;
+    callContactBtn.disabled = !enabled;
 }
 
 backToContactsBtn.addEventListener('click', showContactsView);
@@ -334,13 +453,14 @@ window.addEventListener('resize', () => {
     }
 });
 
-// Keep user online as long as GENZ Chat tab is open (even when switched to another tab)
+// Online status: true when tab is open AND online; false when offline or closed
 async function setOnlineStatus(isOnline) {
     if (!currentUserPhone) return;
+    const effectiveOnline = Boolean(isOnline) && navigator.onLine;
     await supabaseClient
         .from('genz_accounts')
         .update({
-            is_online: Boolean(isOnline),
+            is_online: effectiveOnline,
             last_seen: new Date().toISOString()
         })
         .eq('phone_number', currentUserPhone);
@@ -356,6 +476,22 @@ function startPresenceHeartbeat() {
         await refreshContactsMeta();
     }, 20000);
 }
+
+window.addEventListener('online', async () => {
+    if (!currentUserPhone) return;
+    await setOnlineStatus(true);
+    await loadSavedContacts();
+    if (activeContactPhone) await fetchConversation();
+});
+
+window.addEventListener('offline', async () => {
+    if (!currentUserPhone) return;
+    await supabaseClient
+        .from('genz_accounts')
+        .update({ is_online: false })
+        .eq('phone_number', currentUserPhone);
+    await refreshContactsMeta();
+});
 
 document.addEventListener('visibilitychange', async () => {
     if (!currentUserPhone) return;
@@ -418,7 +554,7 @@ authForm.addEventListener('submit', async (e) => {
                 .insert([{
                     phone_number: phone,
                     password,
-                    is_online: true,
+                    is_online: navigator.onLine,
                     last_seen: new Date().toISOString()
                 }]);
 
@@ -530,7 +666,10 @@ function restoreCachedMessages(phone, peerPhone) {
 function saveCachedMessages(phone, peerPhone, msgs) {
     try {
         const keys = getCacheKeys(phone);
-        localStorage.setItem(`${keys.messagesPrefix}${peerPhone}`, JSON.stringify(msgs.slice(-60)));
+        const safeList = msgs
+            .filter((m) => !m.is_call_signal)
+            .slice(-40);
+        localStorage.setItem(`${keys.messagesPrefix}${peerPhone}`, JSON.stringify(safeList));
     } catch (_) {}
 }
 
@@ -543,7 +682,6 @@ async function enterChatApp(phone) {
     chatApp.style.display = 'flex';
     authForm.reset();
 
-    // Instant cached UI first
     restoreCachedContacts(phone);
     showContactsView();
 
@@ -562,6 +700,8 @@ async function enterChatApp(phone) {
 }
 
 logoutBtn.addEventListener('click', async () => {
+    cleanupCall();
+    stopVoiceRecording(false);
     await setOnlineStatus(false);
     localStorage.removeItem(SESSION_STORAGE_KEY);
     if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
@@ -575,8 +715,7 @@ logoutBtn.addEventListener('click', async () => {
     activeMessages = [];
     updatePageTitleBadge(0);
 
-    messageInput.disabled = true;
-    sendMessageBtn.disabled = true;
+    updateComposerAndCallState();
     backToContactsBtn.style.display = 'none';
     renderAvatarElement(activeChatAvatarImg, activeChatAvatarFallback, '', '?');
     activeChatTitle.textContent = 'Select a saved contact to start chatting';
@@ -587,7 +726,6 @@ logoutBtn.addEventListener('click', async () => {
     authScreen.style.display = 'block';
 });
 
-// Only load contacts saved by currentUserPhone (owner_phone)
 async function loadSavedContacts() {
     if (!currentUserPhone) return;
 
@@ -633,7 +771,7 @@ async function loadSavedContacts() {
             .in('phone_number', phones),
         supabaseClient
             .from('genz_messages')
-            .select('id, sender_phone, receiver_phone, created_at, read_at, opened_at')
+            .select('id, sender_phone, receiver_phone, created_at, read_at, opened_at, is_call_signal')
             .or(`sender_phone.eq.${currentUserPhone},receiver_phone.eq.${currentUserPhone}`)
             .order('created_at', { ascending: false })
             .limit(200)
@@ -644,7 +782,7 @@ async function loadSavedContacts() {
             const item = contactMap.get(acc.phone_number);
             if (item) {
                 item.avatarUrl = acc.avatar_url || '';
-                item.isOnline = Boolean(acc.is_online);
+                item.isOnline = Boolean(acc.is_online) && isRecentPresence(acc.last_seen);
                 item.lastSeen = acc.last_seen || null;
             }
         });
@@ -652,6 +790,7 @@ async function loadSavedContacts() {
 
     if (msgsRes.data) {
         msgsRes.data.forEach((m) => {
+            if (m.is_call_signal) return;
             const peerPhone = m.sender_phone === currentUserPhone ? m.receiver_phone : m.sender_phone;
             const contact = contactMap.get(peerPhone);
             if (!contact) return;
@@ -704,7 +843,7 @@ function updateActiveChatHeader() {
     activeChatTitle.textContent = displayName;
     activeChatSubtitle.textContent = presenceText
         ? `${activeContactPhone} • ${presenceText}`
-        : `${activeContactPhone} • Opened messages auto-delete after 10 minutes`;
+        : `${activeContactPhone} • Opened items auto-delete after 10 minutes`;
 }
 
 addContactForm.addEventListener('submit', async (e) => {
@@ -807,8 +946,7 @@ async function selectContact(phone) {
     const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
     updatePageTitleBadge(sumUnread);
 
-    messageInput.disabled = false;
-    sendMessageBtn.disabled = false;
+    updateComposerAndCallState();
     messageInput.focus();
 
     updateActiveChatHeader();
@@ -823,8 +961,7 @@ async function selectContact(phone) {
 async function fetchConversation() {
     if (!activeContactPhone) return;
 
-    messageInput.disabled = false;
-    sendMessageBtn.disabled = false;
+    updateComposerAndCallState();
 
     const { data, error } = await supabaseClient
         .from('genz_messages')
@@ -846,6 +983,8 @@ async function fetchConversation() {
     const unreadToMark = [];
 
     for (const msg of (data || [])) {
+        if (msg.is_call_signal) continue;
+
         if (msg.expires_at && new Date(msg.expires_at).getTime() <= now) {
             expiredIds.push(msg.id);
             continue;
@@ -892,7 +1031,7 @@ async function fetchConversation() {
     renderMessages();
 }
 
-// Optimistic UI: show sent message immediately (0ms) then sync with Supabase
+// Optimistic UI for text messages
 messageForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
@@ -937,6 +1076,316 @@ messageForm.addEventListener('submit', async (e) => {
     ]);
 });
 
+// Direct attachment picker on tap (photos and documents)
+attachBtn.addEventListener('click', () => {
+    if (!activeContactPhone) return;
+    attachmentFileInput.click();
+});
+
+attachmentFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !activeContactPhone) return;
+
+    try {
+        let filePayload = '';
+        let mimeType = file.type || 'application/octet-stream';
+
+        if (file.type && file.type.startsWith('image/')) {
+            filePayload = await compressAttachmentImage(file);
+            mimeType = 'image/jpeg';
+        } else {
+            if (file.size > 1500000) {
+                alert('Please choose a document smaller than 1.5 MB so chat stays fast.');
+                return;
+            }
+            filePayload = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result || ''));
+                reader.onerror = reject;
+                reader.readAsDataURL(file);
+            });
+        }
+
+        const nowIso = new Date().toISOString();
+        const { error } = await supabaseClient
+            .from('genz_messages')
+            .insert([{
+                sender_phone: currentUserPhone,
+                receiver_phone: activeContactPhone,
+                message_text: file.name,
+                file_data: filePayload,
+                file_name: file.name,
+                file_type: mimeType,
+                delivered_at: nowIso
+            }]);
+
+        if (error) {
+            alert('Failed to send file: ' + error.message);
+            return;
+        }
+
+        await Promise.all([
+            fetchConversation(),
+            loadSavedContacts()
+        ]);
+    } catch (_) {
+        alert('Could not attach this file.');
+    } finally {
+        attachmentFileInput.value = '';
+    }
+});
+
+// Voice notes (auto-expire 10 minutes after opened)
+voiceRecordBtn.addEventListener('click', async () => {
+    if (!activeContactPhone) return;
+
+    if (!isRecordingVoice) {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            audioChunks = [];
+            mediaRecorder = new MediaRecorder(stream);
+
+            mediaRecorder.ondataavailable = (ev) => {
+                if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
+            };
+
+            mediaRecorder.onstop = async () => {
+                stream.getTracks().forEach((t) => t.stop());
+                const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+                if (blob.size < 300) return;
+
+                const base64Audio = await new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(String(reader.result || ''));
+                    reader.onerror = reject;
+                    reader.readAsDataURL(blob);
+                });
+
+                const nowIso = new Date().toISOString();
+                const { error } = await supabaseClient
+                    .from('genz_messages')
+                    .insert([{
+                        sender_phone: currentUserPhone,
+                        receiver_phone: activeContactPhone,
+                        message_text: 'Voice note',
+                        audio_data: base64Audio,
+                        delivered_at: nowIso
+                    }]);
+
+                if (error) {
+                    alert('Failed to send voice note: ' + error.message);
+                    return;
+                }
+
+                await Promise.all([
+                    fetchConversation(),
+                    loadSavedContacts()
+                ]);
+            };
+
+            mediaRecorder.start();
+            isRecordingVoice = true;
+            voiceRecordBtn.textContent = 'Stop';
+            voiceRecordBtn.classList.add('recording');
+        } catch (_) {
+            alert('Microphone permission is needed to send voice notes.');
+        }
+    } else {
+        stopVoiceRecording(true);
+    }
+});
+
+function stopVoiceRecording(shouldSend) {
+    if (mediaRecorder && isRecordingVoice) {
+        if (!shouldSend) {
+            mediaRecorder.onstop = null;
+            mediaRecorder.stream?.getTracks().forEach((t) => t.stop());
+        }
+        try {
+            mediaRecorder.stop();
+        } catch (_) {}
+    }
+    isRecordingVoice = false;
+    voiceRecordBtn.textContent = 'Mic';
+    voiceRecordBtn.classList.remove('recording');
+}
+
+// WebRTC Calling: rings like WhatsApp, zero call recording/storage
+async function sendCallSignal(targetPhone, payloadObj) {
+    const expiresAt = new Date(Date.now() + 60000).toISOString();
+    await supabaseClient
+        .from('genz_messages')
+        .insert([{
+            sender_phone: currentUserPhone,
+            receiver_phone: targetPhone,
+            message_text: JSON.stringify(payloadObj),
+            is_call_signal: true,
+            expires_at: expiresAt
+        }]);
+}
+
+async function deleteSignalRow(signalId) {
+    if (!signalId) return;
+    await supabaseClient.from('genz_messages').delete().eq('id', signalId);
+}
+
+function ensureRemoteAudioElement() {
+    if (!remoteAudioEl) {
+        remoteAudioEl = document.createElement('audio');
+        remoteAudioEl.autoplay = true;
+        remoteAudioEl.playsInline = true;
+        document.body.appendChild(remoteAudioEl);
+    }
+}
+
+async function createPeerConnection(peerPhone) {
+    ensureRemoteAudioElement();
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    localStream = stream;
+    stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+
+    pc.ontrack = (event) => {
+        if (event.streams && event.streams[0]) {
+            remoteAudioEl.srcObject = event.streams[0];
+        }
+    };
+
+    pc.onicecandidate = async (event) => {
+        if (event.candidate) {
+            await sendCallSignal(peerPhone, {
+                type: 'ice',
+                candidate: event.candidate
+            });
+        }
+    };
+
+    peerConnection = pc;
+    return pc;
+}
+
+callContactBtn.addEventListener('click', async () => {
+    if (!activeContactPhone || activeCallPeerPhone) return;
+    const target = activeContactPhone;
+    activeCallPeerPhone = target;
+
+    try {
+        const pc = await createPeerConnection(target);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        callBanner.style.display = 'flex';
+        acceptCallBtn.style.display = 'none';
+        callStatusText.textContent = `Calling ${target}...`;
+        startRinging();
+
+        await sendCallSignal(target, {
+            type: 'offer',
+            sdp: offer
+        });
+    } catch (_) {
+        alert('Could not start call. Please allow microphone access.');
+        cleanupCall();
+    }
+});
+
+acceptCallBtn.addEventListener('click', async () => {
+    if (!pendingIncomingCall) return;
+    stopRinging();
+    const { senderPhone, sdp, signalId } = pendingIncomingCall;
+    pendingIncomingCall = null;
+    activeCallPeerPhone = senderPhone;
+
+    try {
+        const pc = await createPeerConnection(senderPhone);
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+
+        acceptCallBtn.style.display = 'none';
+        callStatusText.textContent = `Connected with ${senderPhone}`;
+
+        await sendCallSignal(senderPhone, {
+            type: 'answer',
+            sdp: answer
+        });
+        await deleteSignalRow(signalId);
+    } catch (_) {
+        cleanupCall();
+    }
+});
+
+hangupCallBtn.addEventListener('click', async () => {
+    const peer = activeCallPeerPhone || pendingIncomingCall?.senderPhone || '';
+    if (peer) {
+        await sendCallSignal(peer, { type: 'hangup' });
+    }
+    cleanupCall();
+});
+
+function cleanupCall() {
+    stopRinging();
+    pendingIncomingCall = null;
+    activeCallPeerPhone = '';
+
+    if (localStream) {
+        localStream.getTracks().forEach((t) => t.stop());
+        localStream = null;
+    }
+    if (peerConnection) {
+        peerConnection.close();
+        peerConnection = null;
+    }
+    if (remoteAudioEl) {
+        remoteAudioEl.srcObject = null;
+    }
+    callBanner.style.display = 'none';
+    acceptCallBtn.style.display = 'none';
+    callStatusText.textContent = '';
+}
+
+async function handleIncomingCallSignal(row) {
+    if (!row || row.receiver_phone !== currentUserPhone) return;
+    if (handledSignalIds.has(row.id)) return;
+    handledSignalIds.add(row.id);
+
+    let data = null;
+    try {
+        data = JSON.parse(row.message_text || '{}');
+    } catch (_) {
+        return;
+    }
+
+    if (data.type === 'offer') {
+        pendingIncomingCall = {
+            senderPhone: row.sender_phone,
+            sdp: data.sdp,
+            signalId: row.id
+        };
+        const peer = contacts.find((c) => c.phone === row.sender_phone);
+        const callerName = peer ? peer.name : row.sender_phone;
+
+        callBanner.style.display = 'flex';
+        acceptCallBtn.style.display = 'inline-block';
+        callStatusText.textContent = `Incoming call from ${callerName} (${row.sender_phone})...`;
+        startRinging();
+    } else if (data.type === 'answer' && peerConnection) {
+        stopRinging();
+        await peerConnection.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        callStatusText.textContent = `Connected with ${row.sender_phone}`;
+        await deleteSignalRow(row.id);
+    } else if (data.type === 'ice' && peerConnection && data.candidate) {
+        try {
+            await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
+        } catch (_) {}
+        await deleteSignalRow(row.id);
+    } else if (data.type === 'hangup') {
+        await deleteSignalRow(row.id);
+        cleanupCall();
+    }
+}
+
 async function editMessage(msg) {
     if (!msg || msg.sender_phone !== currentUserPhone) return;
     const updated = prompt('Edit your message:', msg.message_text);
@@ -977,7 +1426,14 @@ function subscribeRealtime() {
             { event: 'INSERT', schema: 'public', table: 'genz_messages' },
             async (payload) => {
                 const row = payload.new;
-                if (row && row.receiver_phone === currentUserPhone) {
+                if (!row) return;
+
+                if (row.is_call_signal && row.receiver_phone === currentUserPhone) {
+                    await handleIncomingCallSignal(row);
+                    return;
+                }
+
+                if (row.receiver_phone === currentUserPhone) {
                     if (!playedNotificationIds.has(row.id)) {
                         playedNotificationIds.add(row.id);
                         await handleIncomingMessageAlert(row.sender_phone, row.message_text || 'New message');
@@ -1041,6 +1497,7 @@ function startExpiryWatcher() {
     }, 1000);
 }
 
+// Single tick (✓) when offline/no data; double ticks (✓✓) when online/opened
 function getReceiptHtml(msg) {
     if (msg.read_at || msg.opened_at) {
         return '<span class="receipt-ticks read" title="Read">✓✓</span>';
@@ -1088,12 +1545,35 @@ function renderMessages() {
         const topRow = document.createElement('div');
         topRow.className = 'msg-top-row';
 
-        const textSpan = document.createElement('div');
-        textSpan.className = 'msg-text';
-        textSpan.textContent = msg.message_text;
-        topRow.appendChild(textSpan);
+        const contentCol = document.createElement('div');
+        contentCol.className = 'msg-text';
 
-        if (isMine && !String(msg.id).startsWith('temp_')) {
+        if (msg.audio_data) {
+            const audioEl = document.createElement('audio');
+            audioEl.controls = true;
+            audioEl.src = msg.audio_data;
+            audioEl.className = 'msg-audio';
+            contentCol.appendChild(audioEl);
+        } else if (msg.file_data && msg.file_type && msg.file_type.startsWith('image/')) {
+            const imgEl = document.createElement('img');
+            imgEl.src = msg.file_data;
+            imgEl.alt = msg.file_name || 'Photo';
+            imgEl.className = 'msg-image';
+            contentCol.appendChild(imgEl);
+        } else if (msg.file_data) {
+            const linkEl = document.createElement('a');
+            linkEl.href = msg.file_data;
+            linkEl.download = msg.file_name || 'document';
+            linkEl.textContent = `Document: ${msg.file_name || 'Download file'}`;
+            linkEl.className = 'msg-doc-link';
+            contentCol.appendChild(linkEl);
+        } else {
+            contentCol.textContent = msg.message_text;
+        }
+
+        topRow.appendChild(contentCol);
+
+        if (isMine && !String(msg.id).startsWith('temp_') && !msg.audio_data && !msg.file_data) {
             const editBtn = document.createElement('button');
             editBtn.type = 'button';
             editBtn.className = 'edit-msg-btn';
