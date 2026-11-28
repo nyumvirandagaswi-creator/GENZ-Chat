@@ -1027,7 +1027,7 @@ async function fetchMessages() {
             .limit(80);
 
         if (error) {
-            console.error(error.message);
+            console.error('Fetch messages error:', error.message);
             return;
         }
 
@@ -1035,14 +1035,12 @@ async function fetchMessages() {
 
         const nowMs = Date.now();
         const freshRows = [];
-        const expiredIds = [];
         const markOpenedRows = [];
 
         for (const row of (data || [])) {
             if (row.is_call_signal) continue;
 
             if (row.expires_at && new Date(row.expires_at).getTime() <= nowMs) {
-                expiredIds.push(row.id);
                 continue;
             }
 
@@ -1072,17 +1070,13 @@ async function fetchMessages() {
             m.receiver_phone === peerPhone &&
             !freshRows.some((dbRow) =>
                 dbRow.message_text === m.message_text &&
-                Math.abs(new Date(dbRow.created_at).getTime() - new Date(m.created_at).getTime()) < 15000
+                Math.abs(new Date(dbRow.created_at).getTime() - new Date(m.created_at).getTime()) < 20000
             )
         );
 
         messages = [...freshRows, ...pendingTemp];
         saveCachedMessages(currentUserPhone, peerPhone, freshRows);
         drawMessagesFeed();
-
-        if (expiredIds.length > 0) {
-            await supabaseClient.from('genz_messages').delete().in('id', expiredIds);
-        }
 
         if (markOpenedRows.length > 0) {
             const ids = markOpenedRows.map((x) => x.id);
