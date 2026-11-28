@@ -33,15 +33,24 @@ let deferredInstallPrompt = null;
 // Voice & Call state
 let mediaRecorder = null;
 let audioChunks = [];
+let selectedAudioMimeType = '';
 let isRecordingVoice = false;
 let peerConnection = null;
 let localStream = null;
 let remoteAudioEl = null;
+let pendingIceCandidates = [];
 let pendingIncomingCall = null;
 let activeCallPeerPhone = '';
 
 const RTC_CONFIG = {
-    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+    iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun2.l.google.com:19302' },
+        { urls: 'stun:stun.services.mozilla.com' },
+        { urls: 'stun:global.stun.twilio.com:3478' }
+    ],
+    iceCandidatePoolSize: 10
 };
 
 // Elements
@@ -128,50 +137,64 @@ window.addEventListener('appinstalled', () => {
     updateInstallButtonsVisibility(false);
 });
 
+function ensureAudioContextUnlocked() {
+    try {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) return null;
+        if (!audioCtx) audioCtx = new AudioContextClass();
+        if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+        }
+        return audioCtx;
+    } catch (_) {
+        return null;
+    }
+}
+
+document.addEventListener('pointerdown', () => {
+    ensureAudioContextUnlocked();
+}, { passive: true });
+
 // Two distinct sounds: soft in-chat chime vs full notification alert
 function playInChatSound() {
     try {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (!AudioContextClass) return;
-        if (!audioCtx) audioCtx = new AudioContextClass();
-        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const ctx = ensureAudioContextUnlocked();
+        if (!ctx) return;
 
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(520, audioCtx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(680, audioCtx.currentTime + 0.08);
+        osc.frequency.setValueAtTime(520, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(680, ctx.currentTime + 0.08);
 
-        gain.gain.setValueAtTime(0.035, audioCtx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.09);
+        gain.gain.setValueAtTime(0.04, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.09);
 
         osc.connect(gain);
-        gain.connect(audioCtx.destination);
+        gain.connect(ctx.destination);
         osc.start();
-        osc.stop(audioCtx.currentTime + 0.09);
+        osc.stop(ctx.currentTime + 0.09);
     } catch (_) {}
 }
 
 function playNotificationSound() {
     try {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (!AudioContextClass) return;
-        if (!audioCtx) audioCtx = new AudioContextClass();
-        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const ctx = ensureAudioContextUnlocked();
+        if (!ctx) return;
 
-        const now = audioCtx.currentTime;
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
         osc.type = 'triangle';
         osc.frequency.setValueAtTime(880, now);
         osc.frequency.setValueAtTime(1046, now + 0.11);
         osc.frequency.exponentialRampToValueAtTime(740, now + 0.28);
 
-        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.setValueAtTime(0.14, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
 
         osc.connect(gain);
-        gain.connect(audioCtx.destination);
+        gain.connect(ctx.destination);
         osc.start(now);
         osc.stop(now + 0.3);
     } catch (_) {}
@@ -179,27 +202,25 @@ function playNotificationSound() {
 
 function playRingToneOnce() {
     try {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (!AudioContextClass) return;
-        if (!audioCtx) audioCtx = new AudioContextClass();
-        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const ctx = ensureAudioContextUnlocked();
+        if (!ctx) return;
 
-        const now = audioCtx.currentTime;
-        const osc1 = audioCtx.createOscillator();
-        const osc2 = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
+        const now = ctx.currentTime;
+        const osc1 = ctx.createOscillator();
+        const osc2 = ctx.createOscillator();
+        const gain = ctx.createGain();
 
         osc1.type = 'sine';
         osc2.type = 'sine';
         osc1.frequency.setValueAtTime(440, now);
         osc2.frequency.setValueAtTime(480, now);
 
-        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.setValueAtTime(0.12, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
 
         osc1.connect(gain);
         osc2.connect(gain);
-        gain.connect(audioCtx.destination);
+        gain.connect(ctx.destination);
 
         osc1.start(now);
         osc2.start(now);
@@ -211,7 +232,7 @@ function playRingToneOnce() {
 function startRinging() {
     stopRinging();
     playRingToneOnce();
-    ringInterval = setInterval(playRingToneOnce, 1600);
+    ringInterval = setInterval(playRingToneOnce, 1500);
 }
 
 function stopRinging() {
@@ -226,6 +247,33 @@ function updatePageTitleBadge(unreadTotal) {
     document.title = unreadTotal > 0 ? `(${unreadTotal}) GENZ Chat` : 'GENZ Chat';
 }
 
+async function showSystemNotification(title, body) {
+    if (!('Notification' in window)) return;
+    if (Notification.permission === 'default') {
+        await Notification.requestPermission().catch(() => {});
+    }
+    if (Notification.permission !== 'granted') return;
+
+    try {
+        if ('serviceWorker' in navigator && navigator.serviceWorker.ready) {
+            const reg = await navigator.serviceWorker.ready;
+            if (reg && typeof reg.showNotification === 'function') {
+                await reg.showNotification(title, {
+                    body,
+                    tag: 'genz-chat-alert',
+                    renotify: true,
+                    vibrate: [200, 100, 200]
+                });
+                return;
+            }
+        }
+    } catch (_) {}
+
+    try {
+        new Notification(title, { body });
+    } catch (_) {}
+}
+
 async function handleIncomingMessageAlert(senderPhone, messageText) {
     const isActivelyChattingWithSender =
         !document.hidden &&
@@ -238,19 +286,9 @@ async function handleIncomingMessageAlert(senderPhone, messageText) {
     }
 
     playNotificationSound();
-
-    if ('Notification' in window) {
-        if (Notification.permission === 'default') {
-            await Notification.requestPermission().catch(() => {});
-        }
-        if (Notification.permission === 'granted') {
-            const peer = contacts.find((c) => c.phone === senderPhone);
-            const title = peer ? peer.name : senderPhone;
-            new Notification(`GENZ Chat • ${title}`, {
-                body: messageText
-            });
-        }
-    }
+    const peer = contacts.find((c) => c.phone === senderPhone);
+    const title = `GENZ Chat • ${peer ? peer.name : senderPhone}`;
+    await showSystemNotification(title, messageText);
 }
 
 function applyTheme(theme) {
@@ -1135,15 +1173,44 @@ attachmentFileInput.addEventListener('change', async (e) => {
     }
 });
 
-// Voice notes (auto-expire 10 minutes after opened)
+function pickSupportedAudioMimeType() {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+        return '';
+    }
+    const candidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+        'audio/ogg'
+    ];
+    for (const mime of candidates) {
+        if (MediaRecorder.isTypeSupported(mime)) return mime;
+    }
+    return '';
+}
+
+// Voice notes (clear recording & reliable playback, auto-expire 10 minutes after opened)
 voiceRecordBtn.addEventListener('click', async () => {
     if (!activeContactPhone) return;
 
     if (!isRecordingVoice) {
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            ensureAudioContextUnlocked();
+            const stream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true,
+                    channelCount: 1
+                }
+            });
+
             audioChunks = [];
-            mediaRecorder = new MediaRecorder(stream);
+            selectedAudioMimeType = pickSupportedAudioMimeType();
+            mediaRecorder = selectedAudioMimeType
+                ? new MediaRecorder(stream, { mimeType: selectedAudioMimeType })
+                : new MediaRecorder(stream);
 
             mediaRecorder.ondataavailable = (ev) => {
                 if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
@@ -1151,8 +1218,14 @@ voiceRecordBtn.addEventListener('click', async () => {
 
             mediaRecorder.onstop = async () => {
                 stream.getTracks().forEach((t) => t.stop());
-                const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
-                if (blob.size < 300) return;
+                const finalMime = mediaRecorder?.mimeType || selectedAudioMimeType || 'audio/webm';
+                const blob = new Blob(audioChunks, { type: finalMime });
+                audioChunks = [];
+
+                if (!blob.size || blob.size < 250) {
+                    alert('Voice note was too short or empty. Please hold/record a bit longer.');
+                    return;
+                }
 
                 const base64Audio = await new Promise((resolve, reject) => {
                     const reader = new FileReader();
@@ -1183,7 +1256,7 @@ voiceRecordBtn.addEventListener('click', async () => {
                 ]);
             };
 
-            mediaRecorder.start();
+            mediaRecorder.start(250);
             isRecordingVoice = true;
             voiceRecordBtn.textContent = 'Stop';
             voiceRecordBtn.classList.add('recording');
@@ -1200,6 +1273,8 @@ function stopVoiceRecording(shouldSend) {
         if (!shouldSend) {
             mediaRecorder.onstop = null;
             mediaRecorder.stream?.getTracks().forEach((t) => t.stop());
+        } else if (typeof mediaRecorder.requestData === 'function') {
+            try { mediaRecorder.requestData(); } catch (_) {}
         }
         try {
             mediaRecorder.stop();
@@ -1210,7 +1285,7 @@ function stopVoiceRecording(shouldSend) {
     voiceRecordBtn.classList.remove('recording');
 }
 
-// WebRTC Calling: rings like WhatsApp, zero call recording/storage
+// WebRTC Calling: rings like WhatsApp, works across phones, zero call recording/storage
 async function sendCallSignal(targetPhone, payloadObj) {
     const expiresAt = new Date(Date.now() + 60000).toISOString();
     await supabaseClient
@@ -1234,22 +1309,49 @@ function ensureRemoteAudioElement() {
         remoteAudioEl = document.createElement('audio');
         remoteAudioEl.autoplay = true;
         remoteAudioEl.playsInline = true;
+        remoteAudioEl.controls = false;
+        remoteAudioEl.muted = false;
+        remoteAudioEl.volume = 1.0;
         document.body.appendChild(remoteAudioEl);
+    }
+}
+
+async function flushPendingIceCandidates(pc) {
+    if (!pc || !pc.remoteDescription || !pendingIceCandidates.length) return;
+    const queued = [...pendingIceCandidates];
+    pendingIceCandidates = [];
+    for (const cand of queued) {
+        try {
+            await pc.addIceCandidate(new RTCIceCandidate(cand));
+        } catch (_) {}
     }
 }
 
 async function createPeerConnection(peerPhone) {
     ensureRemoteAudioElement();
+    pendingIceCandidates = [];
     const pc = new RTCPeerConnection(RTC_CONFIG);
 
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+        },
+        video: false
+    });
     localStream = stream;
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
     pc.ontrack = (event) => {
+        ensureRemoteAudioElement();
         if (event.streams && event.streams[0]) {
             remoteAudioEl.srcObject = event.streams[0];
+        } else {
+            const inboundStream = new MediaStream([event.track]);
+            remoteAudioEl.srcObject = inboundStream;
         }
+        remoteAudioEl.play().catch(() => {});
     };
 
     pc.onicecandidate = async (event) => {
@@ -1261,18 +1363,29 @@ async function createPeerConnection(peerPhone) {
         }
     };
 
+    pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') {
+            stopRinging();
+            if (remoteAudioEl) remoteAudioEl.play().catch(() => {});
+            callStatusText.textContent = `Connected with ${peerPhone}`;
+        } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+            cleanupCall();
+        }
+    };
+
     peerConnection = pc;
     return pc;
 }
 
 callContactBtn.addEventListener('click', async () => {
     if (!activeContactPhone || activeCallPeerPhone) return;
+    ensureAudioContextUnlocked();
     const target = activeContactPhone;
     activeCallPeerPhone = target;
 
     try {
         const pc = await createPeerConnection(target);
-        const offer = await pc.createOffer();
+        const offer = await pc.createOffer({ offerToReceiveAudio: true });
         await pc.setLocalDescription(offer);
 
         callBanner.style.display = 'flex';
@@ -1292,6 +1405,7 @@ callContactBtn.addEventListener('click', async () => {
 
 acceptCallBtn.addEventListener('click', async () => {
     if (!pendingIncomingCall) return;
+    ensureAudioContextUnlocked();
     stopRinging();
     const { senderPhone, sdp, signalId } = pendingIncomingCall;
     pendingIncomingCall = null;
@@ -1300,6 +1414,8 @@ acceptCallBtn.addEventListener('click', async () => {
     try {
         const pc = await createPeerConnection(senderPhone);
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        await flushPendingIceCandidates(pc);
+
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
 
@@ -1328,6 +1444,7 @@ function cleanupCall() {
     stopRinging();
     pendingIncomingCall = null;
     activeCallPeerPhone = '';
+    pendingIceCandidates = [];
 
     if (localStream) {
         localStream.getTracks().forEach((t) => t.stop());
@@ -1370,15 +1487,23 @@ async function handleIncomingCallSignal(row) {
         acceptCallBtn.style.display = 'inline-block';
         callStatusText.textContent = `Incoming call from ${callerName} (${row.sender_phone})...`;
         startRinging();
+        playNotificationSound();
+        await showSystemNotification(`GENZ Chat • Incoming Call`, `${callerName} (${row.sender_phone}) is calling you`);
     } else if (data.type === 'answer' && peerConnection) {
         stopRinging();
         await peerConnection.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        await flushPendingIceCandidates(peerConnection);
+        if (remoteAudioEl) remoteAudioEl.play().catch(() => {});
         callStatusText.textContent = `Connected with ${row.sender_phone}`;
         await deleteSignalRow(row.id);
-    } else if (data.type === 'ice' && peerConnection && data.candidate) {
-        try {
-            await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
-        } catch (_) {}
+    } else if (data.type === 'ice') {
+        if (peerConnection && peerConnection.remoteDescription) {
+            try {
+                await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
+            } catch (_) {}
+        } else if (data.candidate) {
+            pendingIceCandidates.push(data.candidate);
+        }
         await deleteSignalRow(row.id);
     } else if (data.type === 'hangup') {
         await deleteSignalRow(row.id);
@@ -1551,8 +1676,14 @@ function renderMessages() {
         if (msg.audio_data) {
             const audioEl = document.createElement('audio');
             audioEl.controls = true;
+            audioEl.preload = 'metadata';
             audioEl.src = msg.audio_data;
             audioEl.className = 'msg-audio';
+            audioEl.addEventListener('play', () => {
+                ensureAudioContextUnlocked();
+                audioEl.muted = false;
+                audioEl.volume = 1.0;
+            });
             contentCol.appendChild(audioEl);
         } else if (msg.file_data && msg.file_type && msg.file_type.startsWith('image/')) {
             const imgEl = document.createElement('img');
