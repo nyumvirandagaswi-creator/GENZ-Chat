@@ -44,6 +44,14 @@
 
     <!-- 2. MAIN CHAT APP -->
     <div id="chatApp" class="app-shell" style="display: none;">
+        <div id="callBanner" class="call-banner global-call-banner" style="display: none;">
+            <span id="callStatusText">Calling...</span>
+            <div class="call-banner-actions">
+                <button id="acceptCallBtn" class="accept-call-btn" type="button" style="display: none;">Answer</button>
+                <button id="hangupCallBtn" class="hangup-call-btn" type="button">End Call</button>
+            </div>
+        </div>
+
         <aside id="contactsSidebar" class="sidebar">
             <div class="sidebar-top">
                 <div class="user-pill">
@@ -94,14 +102,6 @@
                 </div>
 
                 <button id="callContactBtn" class="call-btn" type="button" disabled title="Call contact">Call</button>
-            </div>
-
-            <div id="callBanner" class="call-banner" style="display: none;">
-                <span id="callStatusText">Calling...</span>
-                <div class="call-banner-actions">
-                    <button id="acceptCallBtn" class="accept-call-btn" type="button" style="display: none;">Answer</button>
-                    <button id="hangupCallBtn" class="hangup-call-btn" type="button">End Call</button>
-                </div>
             </div>
 
             <div id="messagesFeed" class="messages-feed">
