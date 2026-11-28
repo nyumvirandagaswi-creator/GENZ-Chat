@@ -7,6 +7,13 @@ const TEN_MINUTES_MS = 10 * 60 * 1000;
 const SESSION_STORAGE_KEY = 'genz_chat_session_phone';
 const THEME_STORAGE_KEY = 'genz_chat_theme';
 
+function getCacheKeys(phone) {
+    return {
+        contacts: `genz_cache_contacts_${phone}`,
+        messagesPrefix: `genz_cache_msgs_${phone}_`
+    };
+}
+
 let authMode = 'login';
 let currentUserPhone = '';
 let currentUserAvatar = '';
@@ -19,6 +26,7 @@ let realtimeChannel = null;
 let cleanupInterval = null;
 let presenceInterval = null;
 let audioCtx = null;
+let deferredInstallPrompt = null;
 
 // Elements
 const authScreen = document.getElementById('authScreen');
@@ -27,6 +35,8 @@ const contactsSidebar = document.getElementById('contactsSidebar');
 const chatPanel = document.getElementById('chatPanel');
 const backToContactsBtn = document.getElementById('backToContactsBtn');
 
+const installAppBtn = document.getElementById('installAppBtn');
+const installAppAuthBtn = document.getElementById('installAppAuthBtn');
 const themeToggleAuthBtn = document.getElementById('themeToggleAuthBtn');
 const themeToggleBtn = document.getElementById('themeToggleBtn');
 
@@ -59,28 +69,86 @@ const messageForm = document.getElementById('messageForm');
 const messageInput = document.getElementById('messageInput');
 const sendMessageBtn = document.getElementById('sendMessageBtn');
 
+// PWA Service Worker & Install Prompt
+if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+}
+
+function updateInstallButtonsVisibility(show) {
+    if (installAppBtn) installAppBtn.style.display = show ? 'inline-flex' : 'none';
+    if (installAppAuthBtn) installAppAuthBtn.style.display = show ? 'inline-flex' : 'none';
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    updateInstallButtonsVisibility(true);
+});
+
+async function triggerAppInstall() {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice.catch(() => {});
+    deferredInstallPrompt = null;
+    updateInstallButtonsVisibility(false);
+}
+
+if (installAppBtn) installAppBtn.addEventListener('click', triggerAppInstall);
+if (installAppAuthBtn) installAppAuthBtn.addEventListener('click', triggerAppInstall);
+
+window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    updateInstallButtonsVisibility(false);
+});
+
+// Two distinct sounds: soft in-chat chime vs full notification alert
+function playInChatSound() {
+    try {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) return;
+        if (!audioCtx) audioCtx = new AudioContextClass();
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(520, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(680, audioCtx.currentTime + 0.08);
+
+        gain.gain.setValueAtTime(0.035, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.09);
+
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.09);
+    } catch (_) {}
+}
+
 function playNotificationSound() {
     try {
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         if (!AudioContextClass) return;
         if (!audioCtx) audioCtx = new AudioContextClass();
-        if (audioCtx.state === 'suspended') {
-            audioCtx.resume();
-        }
+        if (audioCtx.state === 'suspended') audioCtx.resume();
 
+        const now = audioCtx.currentTime;
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(660, audioCtx.currentTime + 0.16);
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.setValueAtTime(1046, now + 0.11);
+        osc.frequency.exponentialRampToValueAtTime(740, now + 0.28);
 
-        gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.2);
+        gain.gain.setValueAtTime(0.11, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
 
         osc.connect(gain);
         gain.connect(audioCtx.destination);
-        osc.start();
-        osc.stop(audioCtx.currentTime + 0.2);
+        osc.start(now);
+        osc.stop(now + 0.3);
     } catch (_) {}
 }
 
@@ -89,14 +157,24 @@ function updatePageTitleBadge(unreadTotal) {
     document.title = unreadTotal > 0 ? `(${unreadTotal}) GENZ Chat` : 'GENZ Chat';
 }
 
-async function triggerIncomingAlert(senderPhone, messageText) {
+async function handleIncomingMessageAlert(senderPhone, messageText) {
+    const isActivelyChattingWithSender =
+        !document.hidden &&
+        document.visibilityState === 'visible' &&
+        activeContactPhone === senderPhone;
+
+    if (isActivelyChattingWithSender) {
+        playInChatSound();
+        return;
+    }
+
     playNotificationSound();
 
     if ('Notification' in window) {
         if (Notification.permission === 'default') {
-            await Notification.requestPermission();
+            await Notification.requestPermission().catch(() => {});
         }
-        if (Notification.permission === 'granted' && (document.hidden || activeContactPhone !== senderPhone)) {
+        if (Notification.permission === 'granted') {
             const peer = contacts.find((c) => c.phone === senderPhone);
             const title = peer ? peer.name : senderPhone;
             new Notification(`GENZ Chat • ${title}`, {
@@ -186,7 +264,36 @@ function renderAvatarElement(imgEl, fallbackEl, avatarUrl, fallbackText) {
     }
 }
 
-function isMobileView() {
+function compressAvatarFile(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const img = new Image();
+            img.onload = () => {
+                const maxSize = 160;
+                let width = img.width;
+                let height = img.height;
+                if (width > height && width > maxSize) {
+                    height = Math.round((height * maxSize) / width);
+                    width = maxSize;
+                } else if (height >= width && height > maxSize) {
+                    width = Math.round((width * maxSize) / height);
+                    height = maxSize;
+                }
+                const canvas = document.createElement('canvas');
+                canvas.width = width;
+                canvas.height = height;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(img, 0, 0, width, height);
+                resolve(canvas.toDataURL('image/jpeg', 0.72));
+            };
+            img.onerror = reject;
+            img.src = String(reader.result || '');
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+    });
+}function isMobileView() {
     return window.innerWidth <= 768;
 }
 
@@ -227,6 +334,7 @@ window.addEventListener('resize', () => {
     }
 });
 
+// Keep user online as long as GENZ Chat tab is open (even when switched to another tab)
 async function setOnlineStatus(isOnline) {
     if (!currentUserPhone) return;
     await supabaseClient
@@ -240,18 +348,18 @@ async function setOnlineStatus(isOnline) {
 
 function startPresenceHeartbeat() {
     if (presenceInterval) clearInterval(presenceInterval);
-    setOnlineStatus(!document.hidden);
+    setOnlineStatus(true);
 
     presenceInterval = setInterval(async () => {
         if (!currentUserPhone) return;
-        await setOnlineStatus(!document.hidden);
+        await setOnlineStatus(true);
         await refreshContactsMeta();
     }, 20000);
 }
 
 document.addEventListener('visibilitychange', async () => {
     if (!currentUserPhone) return;
-    await setOnlineStatus(!document.hidden);
+    await setOnlineStatus(true);
     if (!document.hidden && activeContactPhone) {
         await fetchConversation();
         await loadSavedContacts();
@@ -362,18 +470,11 @@ avatarFileInput.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     if (!file || !currentUserPhone) return;
 
-    if (file.size > 900 * 1024) {
-        alert('Please select an image smaller than 900 KB.');
-        avatarFileInput.value = '';
-        return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = async () => {
-        const dataUrl = String(reader.result || '');
+    try {
+        const compressedDataUrl = await compressAvatarFile(file);
         const { error } = await supabaseClient
             .from('genz_accounts')
-            .update({ avatar_url: dataUrl })
+            .update({ avatar_url: compressedDataUrl })
             .eq('phone_number', currentUserPhone);
 
         if (error) {
@@ -381,12 +482,57 @@ avatarFileInput.addEventListener('change', async (e) => {
             return;
         }
 
-        currentUserAvatar = dataUrl;
+        currentUserAvatar = compressedDataUrl;
         renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
         await loadSavedContacts();
-    };
-    reader.readAsDataURL(file);
+    } catch (_) {
+        alert('Could not process that image. Please choose another one.');
+    } finally {
+        avatarFileInput.value = '';
+    }
 });
+
+function restoreCachedContacts(phone) {
+    try {
+        const keys = getCacheKeys(phone);
+        const raw = localStorage.getItem(keys.contacts);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+            contacts = parsed;
+            const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
+            updatePageTitleBadge(sumUnread);
+            renderContacts(contactSearch ? contactSearch.value.trim() : '');
+        }
+    } catch (_) {}
+}
+
+function saveCachedContacts(phone, list) {
+    try {
+        const keys = getCacheKeys(phone);
+        localStorage.setItem(keys.contacts, JSON.stringify(list));
+    } catch (_) {}
+}
+
+function restoreCachedMessages(phone, peerPhone) {
+    try {
+        const keys = getCacheKeys(phone);
+        const raw = localStorage.getItem(`${keys.messagesPrefix}${peerPhone}`);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+            activeMessages = parsed;
+            renderMessages();
+        }
+    } catch (_) {}
+}
+
+function saveCachedMessages(phone, peerPhone, msgs) {
+    try {
+        const keys = getCacheKeys(phone);
+        localStorage.setItem(`${keys.messagesPrefix}${peerPhone}`, JSON.stringify(msgs.slice(-60)));
+    } catch (_) {}
+}
 
 async function enterChatApp(phone) {
     currentUserPhone = phone;
@@ -397,14 +543,19 @@ async function enterChatApp(phone) {
     chatApp.style.display = 'flex';
     authForm.reset();
 
+    // Instant cached UI first
+    restoreCachedContacts(phone);
+    showContactsView();
+
     if ('Notification' in window && Notification.permission === 'default') {
         Notification.requestPermission().catch(() => {});
     }
 
     await setOnlineStatus(true);
-    await loadCurrentAccountProfile();
-    await loadSavedContacts();
-    showContactsView();
+    await Promise.all([
+        loadCurrentAccountProfile(),
+        loadSavedContacts()
+    ]);
     startPresenceHeartbeat();
     subscribeRealtime();
     startExpiryWatcher();
@@ -436,8 +587,9 @@ logoutBtn.addEventListener('click', async () => {
     authScreen.style.display = 'block';
 });
 
+// Only load contacts saved by currentUserPhone (owner_phone)
 async function loadSavedContacts() {
-    const contactMap = new Map();
+    if (!currentUserPhone) return;
 
     const { data: savedRows, error } = await supabaseClient
         .from('genz_contacts')
@@ -445,67 +597,65 @@ async function loadSavedContacts() {
         .eq('owner_phone', currentUserPhone)
         .order('created_at', { ascending: false });
 
+    if (error || !savedRows) return;
+
+    const contactMap = new Map();
     const phones = [];
-    if (!error && savedRows) {
-        savedRows.forEach((row) => {
-            if (row.contact_phone && row.contact_phone !== currentUserPhone && !contactMap.has(row.contact_phone)) {
-                const cleanName = normalizeName(row.contact_name);
-                contactMap.set(row.contact_phone, {
-                    phone: row.contact_phone,
-                    name: cleanName || row.contact_phone,
-                    avatarUrl: '',
-                    isOnline: false,
-                    lastSeen: null,
-                    unreadCount: 0,
-                    lastActivityMs: 0
-                });
-                phones.push(row.contact_phone);
+
+    savedRows.forEach((row) => {
+        if (row.contact_phone && row.contact_phone !== currentUserPhone && !contactMap.has(row.contact_phone)) {
+            const cleanName = normalizeName(row.contact_name);
+            contactMap.set(row.contact_phone, {
+                phone: row.contact_phone,
+                name: cleanName || row.contact_phone,
+                avatarUrl: '',
+                isOnline: false,
+                lastSeen: null,
+                unreadCount: 0,
+                lastActivityMs: 0
+            });
+            phones.push(row.contact_phone);
+        }
+    });
+
+    if (phones.length === 0) {
+        contacts = [];
+        saveCachedContacts(currentUserPhone, contacts);
+        updatePageTitleBadge(0);
+        renderContacts(contactSearch ? contactSearch.value.trim() : '');
+        return;
+    }
+
+    const [accountsRes, msgsRes] = await Promise.all([
+        supabaseClient
+            .from('genz_accounts')
+            .select('phone_number, avatar_url, is_online, last_seen')
+            .in('phone_number', phones),
+        supabaseClient
+            .from('genz_messages')
+            .select('id, sender_phone, receiver_phone, created_at, read_at, opened_at')
+            .or(`sender_phone.eq.${currentUserPhone},receiver_phone.eq.${currentUserPhone}`)
+            .order('created_at', { ascending: false })
+            .limit(200)
+    ]);
+
+    if (accountsRes.data) {
+        accountsRes.data.forEach((acc) => {
+            const item = contactMap.get(acc.phone_number);
+            if (item) {
+                item.avatarUrl = acc.avatar_url || '';
+                item.isOnline = Boolean(acc.is_online);
+                item.lastSeen = acc.last_seen || null;
             }
         });
     }
 
-    if (phones.length > 0) {
-        const { data: accountsData } = await supabaseClient
-            .from('genz_accounts')
-            .select('phone_number, avatar_url, is_online, last_seen')
-            .in('phone_number', phones);
-
-        if (accountsData) {
-            accountsData.forEach((acc) => {
-                const item = contactMap.get(acc.phone_number);
-                if (item) {
-                    item.avatarUrl = acc.avatar_url || '';
-                    item.isOnline = Boolean(acc.is_online);
-                    item.lastSeen = acc.last_seen || null;
-                }
-            });
-        }
-    }
-
-    const { data: msgRows } = await supabaseClient
-        .from('genz_messages')
-        .select('id, sender_phone, receiver_phone, created_at, read_at, opened_at')
-        .or(`sender_phone.eq.${currentUserPhone},receiver_phone.eq.${currentUserPhone}`)
-        .order('created_at', { ascending: false });
-
-    if (msgRows) {
-        msgRows.forEach((m) => {
+    if (msgsRes.data) {
+        msgsRes.data.forEach((m) => {
             const peerPhone = m.sender_phone === currentUserPhone ? m.receiver_phone : m.sender_phone;
-            if (!peerPhone) return;
-
-            if (!contactMap.has(peerPhone)) {
-                contactMap.set(peerPhone, {
-                    phone: peerPhone,
-                    name: peerPhone,
-                    avatarUrl: '',
-                    isOnline: false,
-                    lastSeen: null,
-                    unreadCount: 0,
-                    lastActivityMs: 0
-                });
-            }
-
             const contact = contactMap.get(peerPhone);
+            if (!contact) return;
+
             const msgTime = new Date(m.created_at).getTime() || 0;
             if (msgTime > contact.lastActivityMs) {
                 contact.lastActivityMs = msgTime;
@@ -529,6 +679,8 @@ async function loadSavedContacts() {
         }
         return a.name.localeCompare(b.name);
     });
+
+    saveCachedContacts(currentUserPhone, contacts);
 
     const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
     updatePageTitleBadge(sumUnread);
@@ -647,10 +799,11 @@ function renderContacts(filterText = '') {
 async function selectContact(phone) {
     activeContactPhone = phone;
 
-    // Immediately clear unread badge for this contact in local state
     contacts = contacts.map((c) =>
         c.phone === phone ? { ...c, unreadCount: 0 } : c
     );
+    saveCachedContacts(currentUserPhone, contacts);
+
     const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
     updatePageTitleBadge(sumUnread);
 
@@ -661,6 +814,7 @@ async function selectContact(phone) {
     updateActiveChatHeader();
     renderContacts(contactSearch ? contactSearch.value.trim() : '');
     showChatView();
+    restoreCachedMessages(currentUserPhone, phone);
 
     await fetchConversation();
     await loadSavedContacts();
@@ -678,7 +832,8 @@ async function fetchConversation() {
         .or(
             `and(sender_phone.eq.${currentUserPhone},receiver_phone.eq.${activeContactPhone}),and(sender_phone.eq.${activeContactPhone},receiver_phone.eq.${currentUserPhone})`
         )
-        .order('created_at', { ascending: true });
+        .order('created_at', { ascending: true })
+        .limit(80);
 
     if (error) {
         console.error(error.message);
@@ -687,14 +842,15 @@ async function fetchConversation() {
 
     const now = Date.now();
     const validMessages = [];
+    const expiredIds = [];
+    const unreadToMark = [];
 
     for (const msg of (data || [])) {
         if (msg.expires_at && new Date(msg.expires_at).getTime() <= now) {
-            await deleteMessageById(msg.id);
+            expiredIds.push(msg.id);
             continue;
         }
 
-        // When current user opens/views the chat, mark incoming messages as read & start 10-minute timer
         if (msg.receiver_phone === currentUserPhone && !document.hidden && (!msg.expires_at || !msg.read_at)) {
             const openedAtIso = msg.opened_at || new Date(now).toISOString();
             const expiresAtIso = msg.expires_at || new Date(now + TEN_MINUTES_MS).toISOString();
@@ -704,29 +860,60 @@ async function fetchConversation() {
             msg.expires_at = expiresAtIso;
             msg.read_at = readAtIso;
 
-            await supabaseClient
-                .from('genz_messages')
-                .update({
-                    opened_at: openedAtIso,
-                    expires_at: expiresAtIso,
-                    read_at: readAtIso
-                })
-                .eq('id', msg.id);
+            unreadToMark.push({
+                id: msg.id,
+                opened_at: openedAtIso,
+                expires_at: expiresAtIso,
+                read_at: readAtIso
+            });
         }
 
         validMessages.push(msg);
     }
 
+    if (expiredIds.length > 0) {
+        await supabaseClient.from('genz_messages').delete().in('id', expiredIds);
+    }
+
+    if (unreadToMark.length > 0) {
+        const ids = unreadToMark.map((item) => item.id);
+        await supabaseClient
+            .from('genz_messages')
+            .update({
+                opened_at: unreadToMark[0].opened_at,
+                expires_at: unreadToMark[0].expires_at,
+                read_at: unreadToMark[0].read_at
+            })
+            .in('id', ids);
+    }
+
     activeMessages = validMessages;
+    saveCachedMessages(currentUserPhone, activeContactPhone, activeMessages);
     renderMessages();
 }
 
+// Optimistic UI: show sent message immediately (0ms) then sync with Supabase
 messageForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
     if (!text || !activeContactPhone) return;
 
-    sendMessageBtn.disabled = true;
+    const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const nowIso = new Date().toISOString();
+    const optimisticMsg = {
+        id: tempId,
+        sender_phone: currentUserPhone,
+        receiver_phone: activeContactPhone,
+        message_text: text,
+        created_at: nowIso,
+        delivered_at: nowIso
+    };
+
+    activeMessages = [...activeMessages, optimisticMsg];
+    renderMessages();
+
+    messageInput.value = '';
+    messageInput.focus();
 
     const { error } = await supabaseClient
         .from('genz_messages')
@@ -734,21 +921,20 @@ messageForm.addEventListener('submit', async (e) => {
             sender_phone: currentUserPhone,
             receiver_phone: activeContactPhone,
             message_text: text,
-            delivered_at: new Date().toISOString()
+            delivered_at: nowIso
         }]);
 
-    sendMessageBtn.disabled = false;
-    messageInput.disabled = false;
-
     if (error) {
+        activeMessages = activeMessages.filter((m) => m.id !== tempId);
+        renderMessages();
         alert('Failed to send message: ' + error.message);
         return;
     }
 
-    messageInput.value = '';
-    messageInput.focus();
-    await fetchConversation();
-    await loadSavedContacts();
+    await Promise.all([
+        fetchConversation(),
+        loadSavedContacts()
+    ]);
 });
 
 async function editMessage(msg) {
@@ -759,17 +945,22 @@ async function editMessage(msg) {
     const cleanText = updated.trim();
     if (!cleanText || cleanText === msg.message_text) return;
 
+    msg.message_text = cleanText;
+    msg.edited_at = new Date().toISOString();
+    renderMessages();
+
     const { error } = await supabaseClient
         .from('genz_messages')
         .update({
             message_text: cleanText,
-            edited_at: new Date().toISOString()
+            edited_at: msg.edited_at
         })
         .eq('id', msg.id)
         .eq('sender_phone', currentUserPhone);
 
     if (error) {
         alert('Failed to edit message: ' + error.message);
+        await fetchConversation();
         return;
     }
 
@@ -789,7 +980,7 @@ function subscribeRealtime() {
                 if (row && row.receiver_phone === currentUserPhone) {
                     if (!playedNotificationIds.has(row.id)) {
                         playedNotificationIds.add(row.id);
-                        await triggerIncomingAlert(row.sender_phone, row.message_text || 'New message');
+                        await handleIncomingMessageAlert(row.sender_phone, row.message_text || 'New message');
                     }
                 }
                 if (activeContactPhone) {
@@ -834,41 +1025,32 @@ function startExpiryWatcher() {
     cleanupInterval = setInterval(async () => {
         if (!activeMessages.length) return;
         const now = Date.now();
-        let changed = false;
+        const expiredIds = activeMessages
+            .filter((msg) => msg.expires_at && new Date(msg.expires_at).getTime() <= now)
+            .map((msg) => msg.id);
 
-        for (const msg of activeMessages) {
-            if (msg.expires_at && new Date(msg.expires_at).getTime() <= now) {
-                await deleteMessageById(msg.id);
-                changed = true;
-            }
-        }
-
-        if (changed) {
-            await fetchConversation();
-            await loadSavedContacts();
+        if (expiredIds.length > 0) {
+            await supabaseClient.from('genz_messages').delete().in('id', expiredIds);
+            await Promise.all([
+                fetchConversation(),
+                loadSavedContacts()
+            ]);
         } else {
             renderMessages();
         }
     }, 1000);
 }
 
-async function deleteMessageById(id) {
-    await supabaseClient.from('genz_messages').delete().eq('id', id);
-}
-
 function getReceiptHtml(msg) {
-    // Green double tick when recipient has read/opened the message
     if (msg.read_at || msg.opened_at) {
         return '<span class="receipt-ticks read" title="Read">✓✓</span>';
     }
 
-    // Grey double tick when recipient is currently online
     const peer = contacts.find((c) => c.phone === msg.receiver_phone);
     if (peer && peer.isOnline) {
         return '<span class="receipt-ticks delivered" title="Online / Delivered">✓✓</span>';
     }
 
-    // Single grey tick while recipient is offline / not opened yet
     return '<span class="receipt-ticks sent" title="Sent">✓</span>';
 }
 
@@ -911,7 +1093,7 @@ function renderMessages() {
         textSpan.textContent = msg.message_text;
         topRow.appendChild(textSpan);
 
-        if (isMine) {
+        if (isMine && !String(msg.id).startsWith('temp_')) {
             const editBtn = document.createElement('button');
             editBtn.type = 'button';
             editBtn.className = 'edit-msg-btn';
