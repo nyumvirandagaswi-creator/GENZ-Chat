@@ -12,6 +12,7 @@
     --msg-in: #202c33;
     --tick-grey: #8696a0;
     --tick-read: #25d366;
+    --danger: #ef4444;
 }
 
 body.theme-light {
@@ -28,6 +29,7 @@ body.theme-light {
     --msg-in: #ffffff;
     --tick-grey: #667781;
     --tick-read: #16a34a;
+    --danger: #dc2626;
 }
 
 * {
@@ -132,7 +134,7 @@ html, body {
 .auth-form button,
 .add-contact-box button,
 .message-composer button {
-    padding: 12px 16px;
+    padding: 12px 14px;
     border-radius: 10px;
     border: none;
     background: var(--accent);
@@ -362,7 +364,15 @@ html, body {
     border-bottom: 1px solid var(--border-color);
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 10px;
+}
+
+.chat-header-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
 }
 
 .chat-peer-info {
@@ -379,6 +389,61 @@ html, body {
 .chat-header small {
     color: var(--text-muted);
     font-size: 12px;
+}
+
+.call-btn {
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    padding: 8px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.call-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.call-banner {
+    padding: 10px 14px;
+    background: #14362e;
+    color: #e9edef;
+    border-bottom: 1px solid var(--border-color);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.call-banner-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.accept-call-btn {
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.hangup-call-btn {
+    border: none;
+    background: var(--danger);
+    color: #fff;
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-weight: 700;
+    cursor: pointer;
 }
 
 .messages-feed {
@@ -432,6 +497,31 @@ html, body {
     flex: 1;
 }
 
+.msg-audio {
+    width: 220px;
+    max-width: 100%;
+    height: 36px;
+}
+
+.msg-image {
+    max-width: 240px;
+    max-height: 240px;
+    border-radius: 8px;
+    object-fit: cover;
+    display: block;
+}
+
+.msg-doc-link {
+    display: inline-block;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.2);
+    color: var(--text-main);
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: none;
+}
+
 .edit-msg-btn {
     border: none;
     background: rgba(255, 255, 255, 0.08);
@@ -477,7 +567,18 @@ html, body {
     background: var(--bg-elevated);
     border-top: 1px solid var(--border-color);
     display: flex;
+    align-items: center;
     gap: 8px;
+}
+
+.icon-action-btn {
+    padding: 10px 12px;
+    font-size: 13px;
+    flex-shrink: 0;
+}
+
+.icon-action-btn.recording {
+    background: var(--danger);
 }
 
 .message-composer button:disabled,
