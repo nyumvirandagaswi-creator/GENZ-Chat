@@ -7,10 +7,10 @@ const TEN_MINUTES_MS = 10 * 60 * 1000;
 const SESSION_STORAGE_KEY = 'genz_chat_session_phone';
 const THEME_STORAGE_KEY = 'genz_chat_theme';
 
-function getCacheKeys(phone) {
+function getStorageKeys(phone) {
     return {
-        contacts: `genz_cache_contacts_${phone}`,
-        messagesPrefix: `genz_cache_msgs_${phone}_`
+        contacts: `genz_contacts_cache_${phone}`,
+        messagesPrefix: `genz_messages_cache_${phone}_`
     };
 }
 
@@ -19,46 +19,48 @@ let currentUserPhone = '';
 let currentUserAvatar = '';
 let activeContactPhone = '';
 let contacts = [];
-let activeMessages = [];
-let playedNotificationIds = new Set();
-let handledSignalIds = new Set();
-let totalUnreadCount = 0;
+let messages = [];
+let seenMessageIds = new Set();
+let seenSignalIds = new Set();
+let totalUnread = 0;
+
 let realtimeChannel = null;
-let cleanupInterval = null;
-let presenceInterval = null;
-let ringInterval = null;
+let expiryTimer = null;
+let presenceTimer = null;
+let ringTimer = null;
+
 let audioCtx = null;
 let deferredInstallPrompt = null;
-let isFetchingConversation = false;
-let pendingConversationRefresh = false;
+let isLoadingConversation = false;
+let hasQueuedConversationLoad = false;
 
-// Voice recording & WhatsApp-style auto-decoded buffer playback state
-let voiceAudioCtx = null;
-let voiceScriptNode = null;
-let voiceSourceNode = null;
-let voiceStream = null;
-let voiceSamples = [];
-let voiceSampleRate = 16000;
-let voiceTimerInterval = null;
-let voiceSeconds = 0;
-let isRecordingVoice = false;
+// Voice recording & pre-decoded AudioBuffer state
+let recStream = null;
+let recAudioCtx = null;
+let recSource = null;
+let recProcessor = null;
+let recChunks = [];
+let recSampleRate = 16000;
+let recSeconds = 0;
+let recInterval = null;
+let isRecording = false;
 
-const decodedAudioCache = new Map();
-const decodingAudioPromises = new Map();
+const decodedBufferCache = new Map();
+const decodingInFlight = new Map();
 let activeVnSource = null;
-let activeVnMsgId = null;
+let activeVnId = null;
 let activeVnBuffer = null;
-let activeVnStartTime = 0;
-let activeVnOffsetSec = 0;
-let activeVnUiTimer = null;
+let activeVnStartedAt = 0;
+let activeVnOffset = 0;
+let activeVnTicker = null;
 
-// WebRTC Calling state
-let peerConnection = null;
-let localStream = null;
-let remoteAudioEl = null;
-let pendingIceCandidates = [];
-let pendingIncomingCall = null;
-let activeCallPeerPhone = '';
+// WebRTC calling state
+let peerConn = null;
+let callLocalStream = null;
+let remoteAudio = null;
+let iceQueue = [];
+let incomingCallData = null;
+let activeCallPhone = '';
 
 const RTC_CONFIG = {
     iceServers: [
@@ -68,7 +70,7 @@ const RTC_CONFIG = {
     iceCandidatePoolSize: 8
 };
 
-// Elements
+// DOM elements
 const authScreen = document.getElementById('authScreen');
 const chatApp = document.getElementById('chatApp');
 const contactsSidebar = document.getElementById('contactsSidebar');
@@ -118,45 +120,45 @@ const voiceRecordBtn = document.getElementById('voiceRecordBtn');
 const messageInput = document.getElementById('messageInput');
 const sendMessageBtn = document.getElementById('sendMessageBtn');
 
-// PWA Service Worker & Install Prompt
+// Service Worker & PWA install prompt
 if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
         navigator.serviceWorker.register('./sw.js').catch(() => {});
     });
 }
 
-function updateInstallButtonsVisibility(show) {
-    if (installAppBtn) installAppBtn.style.display = show ? 'inline-flex' : 'none';
-    if (installAppAuthBtn) installAppAuthBtn.style.display = show ? 'inline-flex' : 'none';
+function setInstallPromptVisible(visible) {
+    if (installAppBtn) installAppBtn.style.display = visible ? 'inline-flex' : 'none';
+    if (installAppAuthBtn) installAppAuthBtn.style.display = visible ? 'inline-flex' : 'none';
 }
 
 window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
-    updateInstallButtonsVisibility(true);
+    setInstallPromptVisible(true);
 });
 
-async function triggerAppInstall() {
+async function promptInstall() {
     if (!deferredInstallPrompt) return;
     deferredInstallPrompt.prompt();
     await deferredInstallPrompt.userChoice.catch(() => {});
     deferredInstallPrompt = null;
-    updateInstallButtonsVisibility(false);
+    setInstallPromptVisible(false);
 }
 
-if (installAppBtn) installAppBtn.addEventListener('click', triggerAppInstall);
-if (installAppAuthBtn) installAppAuthBtn.addEventListener('click', triggerAppInstall);
+if (installAppBtn) installAppBtn.addEventListener('click', promptInstall);
+if (installAppAuthBtn) installAppAuthBtn.addEventListener('click', promptInstall);
 
 window.addEventListener('appinstalled', () => {
     deferredInstallPrompt = null;
-    updateInstallButtonsVisibility(false);
+    setInstallPromptVisible(false);
 });
 
-function ensureAudioContextUnlocked() {
+function getAudioContext() {
     try {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (!AudioContextClass) return null;
-        if (!audioCtx) audioCtx = new AudioContextClass();
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        if (!audioCtx) audioCtx = new Ctx();
         if (audioCtx.state === 'suspended') {
             audioCtx.resume().catch(() => {});
         }
@@ -167,13 +169,12 @@ function ensureAudioContextUnlocked() {
 }
 
 document.addEventListener('pointerdown', () => {
-    ensureAudioContextUnlocked();
+    getAudioContext();
 }, { passive: true });
 
-// Two distinct sounds: soft in-chat chime vs full notification alert
-function playInChatSound() {
+function playSoftChime() {
     try {
-        const ctx = ensureAudioContextUnlocked();
+        const ctx = getAudioContext();
         if (!ctx) return;
 
         const osc = ctx.createOscillator();
@@ -192,9 +193,9 @@ function playInChatSound() {
     } catch (_) {}
 }
 
-function playNotificationSound() {
+function playAlertTone() {
     try {
-        const ctx = ensureAudioContextUnlocked();
+        const ctx = getAudioContext();
         if (!ctx) return;
 
         const now = ctx.currentTime;
@@ -215,54 +216,54 @@ function playNotificationSound() {
     } catch (_) {}
 }
 
-function playRingToneOnce() {
+function playRingPulse() {
     try {
-        const ctx = ensureAudioContextUnlocked();
+        const ctx = getAudioContext();
         if (!ctx) return;
 
         const now = ctx.currentTime;
-        const osc1 = ctx.createOscillator();
-        const osc2 = ctx.createOscillator();
+        const oscA = ctx.createOscillator();
+        const oscB = ctx.createOscillator();
         const gain = ctx.createGain();
 
-        osc1.type = 'sine';
-        osc2.type = 'sine';
-        osc1.frequency.setValueAtTime(440, now);
-        osc2.frequency.setValueAtTime(480, now);
+        oscA.type = 'sine';
+        oscB.type = 'sine';
+        oscA.frequency.setValueAtTime(440, now);
+        oscB.frequency.setValueAtTime(480, now);
 
         gain.gain.setValueAtTime(0.12, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
 
-        osc1.connect(gain);
-        osc2.connect(gain);
+        oscA.connect(gain);
+        oscB.connect(gain);
         gain.connect(ctx.destination);
 
-        osc1.start(now);
-        osc2.start(now);
-        osc1.stop(now + 0.65);
-        osc2.stop(now + 0.65);
+        oscA.start(now);
+        oscB.start(now);
+        oscA.stop(now + 0.65);
+        oscB.stop(now + 0.65);
     } catch (_) {}
 }
 
-function startRinging() {
-    stopRinging();
-    playRingToneOnce();
-    ringInterval = setInterval(playRingToneOnce, 1500);
+function startRingLoop() {
+    stopRingLoop();
+    playRingPulse();
+    ringTimer = setInterval(playRingPulse, 1500);
 }
 
-function stopRinging() {
-    if (ringInterval) {
-        clearInterval(ringInterval);
-        ringInterval = null;
+function stopRingLoop() {
+    if (ringTimer) {
+        clearInterval(ringTimer);
+        ringTimer = null;
     }
 }
 
-function updatePageTitleBadge(unreadTotal) {
-    totalUnreadCount = unreadTotal;
-    document.title = unreadTotal > 0 ? `(${unreadTotal}) GENZ Chat` : 'GENZ Chat';
+function setUnreadTitle(count) {
+    totalUnread = count;
+    document.title = count > 0 ? `(${count}) GENZ Chat` : 'GENZ Chat';
 }
 
-async function showSystemNotification(title, body) {
+async function notifyUser(title, body) {
     if (!('Notification' in window)) return;
     if (Notification.permission === 'default') {
         await Notification.requestPermission().catch(() => {});
@@ -289,25 +290,25 @@ async function showSystemNotification(title, body) {
     } catch (_) {}
 }
 
-async function handleIncomingMessageAlert(senderPhone, messageText) {
-    const isActivelyChattingWithSender =
+async function triggerIncomingAlert(senderPhone, text) {
+    const viewingChatNow =
         !document.hidden &&
         document.visibilityState === 'visible' &&
         activeContactPhone === senderPhone;
 
-    if (isActivelyChattingWithSender) {
-        playInChatSound();
+    if (viewingChatNow) {
+        playSoftChime();
         return;
     }
 
-    playNotificationSound();
+    playAlertTone();
     const peer = contacts.find((c) => c.phone === senderPhone);
-    const title = `GENZ Chat • ${peer ? peer.name : senderPhone}`;
-    await showSystemNotification(title, messageText);
+    const label = `GENZ Chat • ${peer ? peer.name : senderPhone}`;
+    await notifyUser(label, text);
 }
 
-function applyTheme(theme) {
-    const isLight = theme === 'light';
+function applyThemeMode(mode) {
+    const isLight = mode === 'light';
     document.body.classList.toggle('theme-light', isLight);
     document.body.classList.toggle('theme-dark', !isLight);
     localStorage.setItem(THEME_STORAGE_KEY, isLight ? 'light' : 'dark');
@@ -315,71 +316,67 @@ function applyTheme(theme) {
     if (themeToggleAuthBtn) themeToggleAuthBtn.textContent = isLight ? 'Dark Mode' : 'Light Mode';
 }
 
-function toggleTheme() {
+function toggleThemeMode() {
     const current = localStorage.getItem(THEME_STORAGE_KEY) || 'dark';
-    applyTheme(current === 'dark' ? 'light' : 'dark');
+    applyThemeMode(current === 'dark' ? 'light' : 'dark');
 }
 
-if (themeToggleBtn) themeToggleBtn.addEventListener('click', toggleTheme);
-if (themeToggleAuthBtn) themeToggleAuthBtn.addEventListener('click', toggleTheme);
-applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || 'dark');
+if (themeToggleBtn) themeToggleBtn.addEventListener('click', toggleThemeMode);
+if (themeToggleAuthBtn) themeToggleAuthBtn.addEventListener('click', toggleThemeMode);
+applyThemeMode(localStorage.getItem(THEME_STORAGE_KEY) || 'dark');
 
-function normalizePhone(raw) {
+function cleanPhone(raw) {
     return String(raw || '').replace(/[^\d+]/g, '').trim();
 }
 
-function normalizeName(raw) {
+function cleanName(raw) {
     return String(raw || '').replace(/\s+/g, ' ').trim();
 }
 
-function getInitials(label) {
-    const clean = String(label || '').trim();
-    if (!clean) return 'G';
-    const firstChar = clean.charAt(0);
-    if (firstChar === '0' || /\d/.test(firstChar)) {
-        return 'G';
-    }
-    return firstChar.toUpperCase();
+function initialsOf(text) {
+    const str = String(text || '').trim();
+    if (!str) return 'G';
+    const first = str.charAt(0);
+    if (first === '0' || /\d/.test(first)) return 'G';
+    return first.toUpperCase();
 }
 
-function isRecentPresence(lastSeenIso) {
+function isOnlineFresh(lastSeenIso) {
     if (!lastSeenIso) return false;
-    const dt = new Date(lastSeenIso).getTime();
-    if (Number.isNaN(dt)) return false;
-    return (Date.now() - dt) <= 55000;
+    const ms = new Date(lastSeenIso).getTime();
+    if (Number.isNaN(ms)) return false;
+    return (Date.now() - ms) <= 55000;
 }
 
-function formatLastSeen(lastSeenIso) {
+function formatSeenLabel(lastSeenIso) {
     if (!lastSeenIso) return 'Last seen recently';
     const dt = new Date(lastSeenIso);
     if (Number.isNaN(dt.getTime())) return 'Last seen recently';
 
     const now = new Date();
-    const isSameDay =
+    const sameDay =
         dt.getFullYear() === now.getFullYear() &&
         dt.getMonth() === now.getMonth() &&
         dt.getDate() === now.getDate();
 
-    const timeStr = dt.toLocaleTimeString('en-US', {
+    const clock = dt.toLocaleTimeString('en-US', {
         hour: '2-digit',
         minute: '2-digit',
         hour12: true
     });
 
-    if (isSameDay) {
-        return `Last seen today at ${timeStr}`;
-    }
-    const dateStr = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    return `Last seen ${dateStr} at ${timeStr}`;
+    if (sameDay) return `Last seen today at ${clock}`;
+    const day = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    return `Last seen ${day} at ${clock}`;
 }
 
-function getPresenceText(contact) {
+function presenceSummary(contact) {
     if (!contact) return '';
     if (contact.isOnline) return 'Online';
-    return formatLastSeen(contact.lastSeen);
+    return formatSeenLabel(contact.lastSeen);
 }
 
-function renderAvatarElement(imgEl, fallbackEl, avatarUrl, fallbackText) {
+function paintAvatar(imgEl, fallbackEl, avatarUrl, label) {
     if (!imgEl || !fallbackEl) return;
     if (avatarUrl) {
         imgEl.src = avatarUrl;
@@ -388,32 +385,32 @@ function renderAvatarElement(imgEl, fallbackEl, avatarUrl, fallbackText) {
     } else {
         imgEl.removeAttribute('src');
         imgEl.style.display = 'none';
-        fallbackEl.textContent = getInitials(fallbackText);
+        fallbackEl.textContent = initialsOf(label);
         fallbackEl.style.display = 'inline-flex';
     }
 }
 
-function compressAvatarFile(file) {
+function shrinkAvatar(file) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
             const img = new Image();
             img.onload = () => {
-                const maxSize = 160;
-                let width = img.width;
-                let height = img.height;
-                if (width > height && width > maxSize) {
-                    height = Math.round((height * maxSize) / width);
-                    width = maxSize;
-                } else if (height >= width && height > maxSize) {
-                    width = Math.round((width * maxSize) / height);
-                    height = maxSize;
+                const maxEdge = 160;
+                let w = img.width;
+                let h = img.height;
+                if (w > h && w > maxEdge) {
+                    h = Math.round((h * maxEdge) / w);
+                    w = maxEdge;
+                } else if (h >= w && h > maxEdge) {
+                    w = Math.round((w * maxEdge) / h);
+                    h = maxEdge;
                 }
                 const canvas = document.createElement('canvas');
-                canvas.width = width;
-                canvas.height = height;
+                canvas.width = w;
+                canvas.height = h;
                 const ctx = canvas.getContext('2d');
-                ctx.drawImage(img, 0, 0, width, height);
+                ctx.drawImage(img, 0, 0, w, h);
                 resolve(canvas.toDataURL('image/jpeg', 0.72));
             };
             img.onerror = reject;
@@ -424,27 +421,27 @@ function compressAvatarFile(file) {
     });
 }
 
-function compressAttachmentImage(file) {
+function shrinkPhoto(file) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
             const img = new Image();
             img.onload = () => {
-                const maxDim = 900;
-                let width = img.width;
-                let height = img.height;
-                if (width > height && width > maxDim) {
-                    height = Math.round((height * maxDim) / width);
-                    width = maxDim;
-                } else if (height >= width && height > maxDim) {
-                    width = Math.round((width * maxDim) / height);
-                    height = maxDim;
+                const maxEdge = 900;
+                let w = img.width;
+                let h = img.height;
+                if (w > h && w > maxEdge) {
+                    h = Math.round((h * maxEdge) / w);
+                    w = maxEdge;
+                } else if (h >= w && h > maxEdge) {
+                    w = Math.round((w * maxEdge) / h);
+                    h = maxEdge;
                 }
                 const canvas = document.createElement('canvas');
-                canvas.width = width;
-                canvas.height = height;
+                canvas.width = w;
+                canvas.height = h;
                 const ctx = canvas.getContext('2d');
-                ctx.drawImage(img, 0, 0, width, height);
+                ctx.drawImage(img, 0, 0, w, h);
                 resolve(canvas.toDataURL('image/jpeg', 0.75));
             };
             img.onerror = reject;
@@ -455,13 +452,13 @@ function compressAttachmentImage(file) {
     });
 }
 
-function isMobileView() {
+function isMobileScreen() {
     return window.innerWidth <= 768;
 }
 
-function showContactsView() {
+function openContactsPane() {
     activeContactPhone = '';
-    if (isMobileView()) {
+    if (isMobileScreen()) {
         contactsSidebar.style.display = 'flex';
         chatPanel.style.display = 'none';
         backToContactsBtn.style.display = 'none';
@@ -470,12 +467,12 @@ function showContactsView() {
         chatPanel.style.display = 'flex';
         backToContactsBtn.style.display = 'none';
     }
-    updateComposerAndCallState();
-    renderContacts(contactSearch ? contactSearch.value.trim() : '');
+    syncControlsState();
+    drawContactsList(contactSearch ? contactSearch.value.trim() : '');
 }
 
-function showChatView() {
-    if (isMobileView()) {
+function openChatPane() {
+    if (isMobileScreen()) {
         contactsSidebar.style.display = 'none';
         chatPanel.style.display = 'flex';
         backToContactsBtn.style.display = 'inline-flex';
@@ -484,57 +481,57 @@ function showChatView() {
         chatPanel.style.display = 'flex';
         backToContactsBtn.style.display = 'none';
     }
-    updateComposerAndCallState();
+    syncControlsState();
 }
 
-function updateComposerAndCallState() {
-    const enabled = Boolean(activeContactPhone);
-    messageInput.disabled = !enabled;
-    sendMessageBtn.disabled = !enabled;
-    attachBtn.disabled = !enabled;
-    voiceRecordBtn.disabled = !enabled;
-    callContactBtn.disabled = !enabled;
+function syncControlsState() {
+    const active = Boolean(activeContactPhone);
+    messageInput.disabled = !active;
+    sendMessageBtn.disabled = !active;
+    attachBtn.disabled = !active;
+    voiceRecordBtn.disabled = !active;
+    callContactBtn.disabled = !active;
 }
 
-backToContactsBtn.addEventListener('click', showContactsView);
+backToContactsBtn.addEventListener('click', openContactsPane);
 
 window.addEventListener('resize', () => {
     if (chatApp.style.display === 'none') return;
     if (activeContactPhone) {
-        showChatView();
+        openChatPane();
     } else {
-        showContactsView();
+        openContactsPane();
     }
 });
 
-async function setOnlineStatus(isOnline) {
+async function updatePresence(online) {
     if (!currentUserPhone) return;
-    const effectiveOnline = Boolean(isOnline) && navigator.onLine;
+    const state = Boolean(online) && navigator.onLine;
     await supabaseClient
         .from('genz_accounts')
         .update({
-            is_online: effectiveOnline,
+            is_online: state,
             last_seen: new Date().toISOString()
         })
         .eq('phone_number', currentUserPhone);
 }
 
-function startPresenceHeartbeat() {
-    if (presenceInterval) clearInterval(presenceInterval);
-    setOnlineStatus(true);
+function beginPresenceLoop() {
+    if (presenceTimer) clearInterval(presenceTimer);
+    updatePresence(true);
 
-    presenceInterval = setInterval(async () => {
+    presenceTimer = setInterval(async () => {
         if (!currentUserPhone) return;
-        await setOnlineStatus(true);
-        await refreshContactsMeta();
+        await updatePresence(true);
+        await refreshContactsAndReceipts();
     }, 20000);
 }
 
 window.addEventListener('online', async () => {
     if (!currentUserPhone) return;
-    await setOnlineStatus(true);
-    await loadSavedContacts();
-    if (activeContactPhone) await fetchConversation();
+    await updatePresence(true);
+    await fetchContacts();
+    if (activeContactPhone) await fetchMessages();
 });
 
 window.addEventListener('offline', async () => {
@@ -543,21 +540,21 @@ window.addEventListener('offline', async () => {
         .from('genz_accounts')
         .update({ is_online: false })
         .eq('phone_number', currentUserPhone);
-    await refreshContactsMeta();
+    await refreshContactsAndReceipts();
 });
 
 document.addEventListener('visibilitychange', async () => {
     if (!currentUserPhone) return;
-    await setOnlineStatus(true);
+    await updatePresence(true);
     if (!document.hidden && activeContactPhone) {
-        await fetchConversation();
-        await loadSavedContacts();
+        await fetchMessages();
+        await fetchContacts();
     }
 });
 
 window.addEventListener('beforeunload', () => {
     if (!currentUserPhone) return;
-    setOnlineStatus(false);
+    updatePresence(false);
 });
 
 tabLogin.addEventListener('click', () => {
@@ -578,31 +575,30 @@ tabSignup.addEventListener('click', () => {
 
 authForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const phone = normalizePhone(authPhoneInput.value);
+    const phone = cleanPhone(authPhoneInput.value);
     const password = authPasswordInput.value;
 
     if (!phone || !password) return;
 
     authSubmitBtn.disabled = true;
-    const originalLabel = authSubmitBtn.textContent;
+    const prevText = authSubmitBtn.textContent;
     authSubmitBtn.textContent = 'Please wait...';
 
     try {
         if (authMode === 'signup') {
-            const { data: existing, error: checkError } = await supabaseClient
+            const { data: exists, error: checkErr } = await supabaseClient
                 .from('genz_accounts')
                 .select('phone_number')
                 .eq('phone_number', phone)
                 .maybeSingle();
 
-            if (checkError) throw checkError;
-
-            if (existing) {
+            if (checkErr) throw checkErr;
+            if (exists) {
                 alert('This phone number already has an account. Please use Log In.');
                 return;
             }
 
-            const { error: insertError } = await supabaseClient
+            const { error: insErr } = await supabaseClient
                 .from('genz_accounts')
                 .insert([{
                     phone_number: phone,
@@ -611,40 +607,37 @@ authForm.addEventListener('submit', async (e) => {
                     last_seen: new Date().toISOString()
                 }]);
 
-            if (insertError) throw insertError;
-
-            await enterChatApp(phone);
+            if (insErr) throw insErr;
+            await startSession(phone);
         } else {
-            const { data: account, error: loginError } = await supabaseClient
+            const { data: acc, error: loginErr } = await supabaseClient
                 .from('genz_accounts')
                 .select('phone_number, password, avatar_url')
                 .eq('phone_number', phone)
                 .maybeSingle();
 
-            if (loginError) throw loginError;
-
-            if (!account) {
+            if (loginErr) throw loginErr;
+            if (!acc) {
                 alert('No account found for this phone number. Please click Create Account.');
                 return;
             }
-
-            if (account.password !== password) {
+            if (acc.password !== password) {
                 alert('Incorrect password. Please try again.');
                 return;
             }
 
-            currentUserAvatar = account.avatar_url || '';
-            await enterChatApp(phone);
+            currentUserAvatar = acc.avatar_url || '';
+            await startSession(phone);
         }
     } catch (err) {
         alert('Authentication error: ' + err.message);
     } finally {
         authSubmitBtn.disabled = false;
-        authSubmitBtn.textContent = originalLabel;
+        authSubmitBtn.textContent = prevText;
     }
 });
 
-async function loadCurrentAccountProfile() {
+async function loadOwnProfile() {
     const { data } = await supabaseClient
         .from('genz_accounts')
         .select('avatar_url')
@@ -652,7 +645,7 @@ async function loadCurrentAccountProfile() {
         .maybeSingle();
 
     currentUserAvatar = data?.avatar_url || '';
-    renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
+    paintAvatar(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
 }
 
 avatarFileInput.addEventListener('change', async (e) => {
@@ -660,10 +653,10 @@ avatarFileInput.addEventListener('change', async (e) => {
     if (!file || !currentUserPhone) return;
 
     try {
-        const compressedDataUrl = await compressAvatarFile(file);
+        const dataUrl = await shrinkAvatar(file);
         const { error } = await supabaseClient
             .from('genz_accounts')
-            .update({ avatar_url: compressedDataUrl })
+            .update({ avatar_url: dataUrl })
             .eq('phone_number', currentUserPhone);
 
         if (error) {
@@ -671,9 +664,9 @@ avatarFileInput.addEventListener('change', async (e) => {
             return;
         }
 
-        currentUserAvatar = compressedDataUrl;
-        renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
-        await loadSavedContacts();
+        currentUserAvatar = dataUrl;
+        paintAvatar(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
+        await fetchContacts();
     } catch (_) {
         alert('Could not process that image. Please choose another one.');
     } finally {
@@ -681,98 +674,98 @@ avatarFileInput.addEventListener('change', async (e) => {
     }
 });
 
-function restoreCachedContacts(phone) {
+function loadCachedContacts(phone) {
     try {
-        const keys = getCacheKeys(phone);
+        const keys = getStorageKeys(phone);
         const raw = localStorage.getItem(keys.contacts);
         if (!raw) return;
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) {
             contacts = parsed;
-            const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
-            updatePageTitleBadge(sumUnread);
-            renderContacts(contactSearch ? contactSearch.value.trim() : '');
+            const sum = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
+            setUnreadTitle(sum);
+            drawContactsList(contactSearch ? contactSearch.value.trim() : '');
         }
     } catch (_) {}
 }
 
 function saveCachedContacts(phone, list) {
     try {
-        const keys = getCacheKeys(phone);
+        const keys = getStorageKeys(phone);
         localStorage.setItem(keys.contacts, JSON.stringify(list));
     } catch (_) {}
 }
 
-function restoreCachedMessages(phone, peerPhone) {
+function loadCachedMessages(phone, peerPhone) {
     try {
-        const keys = getCacheKeys(phone);
+        const keys = getStorageKeys(phone);
         const raw = localStorage.getItem(`${keys.messagesPrefix}${peerPhone}`);
         if (!raw) return;
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-            activeMessages = parsed;
-            renderMessages();
+            messages = parsed;
+            drawMessagesFeed();
         }
     } catch (_) {}
 }
 
-function saveCachedMessages(phone, peerPhone, msgs) {
+function saveCachedMessages(phone, peerPhone, list) {
     try {
-        const keys = getCacheKeys(phone);
-        const safeList = msgs
+        const keys = getStorageKeys(phone);
+        const cleanList = list
             .filter((m) => !m.is_call_signal && !String(m.id).startsWith('temp_'))
             .slice(-40);
-        localStorage.setItem(`${keys.messagesPrefix}${peerPhone}`, JSON.stringify(safeList));
+        localStorage.setItem(`${keys.messagesPrefix}${peerPhone}`, JSON.stringify(cleanList));
     } catch (_) {}
 }
 
-async function enterChatApp(phone) {
+async function startSession(phone) {
     currentUserPhone = phone;
     localStorage.setItem(SESSION_STORAGE_KEY, phone);
     currentUserLabel.textContent = phone;
-    renderAvatarElement(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
+    paintAvatar(currentUserAvatarImg, currentUserAvatarFallback, currentUserAvatar, 'G');
     authScreen.style.display = 'none';
     chatApp.style.display = 'flex';
     authForm.reset();
 
-    restoreCachedContacts(phone);
-    showContactsView();
+    loadCachedContacts(phone);
+    openContactsPane();
 
     if ('Notification' in window && Notification.permission === 'default') {
         Notification.requestPermission().catch(() => {});
     }
 
-    await setOnlineStatus(true);
+    await updatePresence(true);
     await Promise.all([
-        loadCurrentAccountProfile(),
-        loadSavedContacts()
+        loadOwnProfile(),
+        fetchContacts()
     ]);
-    startPresenceHeartbeat();
-    subscribeRealtime();
-    startExpiryWatcher();
+    beginPresenceLoop();
+    connectRealtimeChannel();
+    beginExpiryLoop();
 }
 
 logoutBtn.addEventListener('click', async () => {
-    cleanupCall();
-    stopVoiceRecording(false);
-    await setOnlineStatus(false);
+    teardownCall();
+    finishVoiceRecording(false);
+    await updatePresence(false);
     localStorage.removeItem(SESSION_STORAGE_KEY);
     if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
-    if (cleanupInterval) clearInterval(cleanupInterval);
-    if (presenceInterval) clearInterval(presenceInterval);
+    if (expiryTimer) clearInterval(expiryTimer);
+    if (presenceTimer) clearInterval(presenceTimer);
 
     currentUserPhone = '';
     currentUserAvatar = '';
     activeContactPhone = '';
     contacts = [];
-    activeMessages = [];
-    decodedAudioCache.clear();
-    decodingAudioPromises.clear();
-    updatePageTitleBadge(0);
+    messages = [];
+    decodedBufferCache.clear();
+    decodingInFlight.clear();
+    setUnreadTitle(0);
 
-    updateComposerAndCallState();
+    syncControlsState();
     backToContactsBtn.style.display = 'none';
-    renderAvatarElement(activeChatAvatarImg, activeChatAvatarFallback, '', '?');
+    paintAvatar(activeChatAvatarImg, activeChatAvatarFallback, '', '?');
     activeChatTitle.textContent = 'Select a saved contact to start chatting';
     activeChatSubtitle.textContent = '';
     messagesFeed.innerHTML = '<div class="empty-state">Select a contact from Saved Contacts on the left or add a new one above.</div>';
@@ -780,8 +773,7 @@ logoutBtn.addEventListener('click', async () => {
     chatApp.style.display = 'none';
     authScreen.style.display = 'block';
 });
-
-async function loadSavedContacts() {
+async function fetchContacts() {
     if (!currentUserPhone) return;
 
     const { data: savedRows, error } = await supabaseClient
@@ -792,15 +784,15 @@ async function loadSavedContacts() {
 
     if (error || !savedRows) return;
 
-    const contactMap = new Map();
+    const map = new Map();
     const phones = [];
 
     savedRows.forEach((row) => {
-        if (row.contact_phone && row.contact_phone !== currentUserPhone && !contactMap.has(row.contact_phone)) {
-            const cleanName = normalizeName(row.contact_name);
-            contactMap.set(row.contact_phone, {
+        if (row.contact_phone && row.contact_phone !== currentUserPhone && !map.has(row.contact_phone)) {
+            const clean = cleanName(row.contact_name);
+            map.set(row.contact_phone, {
                 phone: row.contact_phone,
-                name: cleanName || row.contact_phone,
+                name: clean || row.contact_phone,
                 avatarUrl: '',
                 isOnline: false,
                 lastSeen: null,
@@ -814,8 +806,8 @@ async function loadSavedContacts() {
     if (phones.length === 0) {
         contacts = [];
         saveCachedContacts(currentUserPhone, contacts);
-        updatePageTitleBadge(0);
-        renderContacts(contactSearch ? contactSearch.value.trim() : '');
+        setUnreadTitle(0);
+        drawContactsList(contactSearch ? contactSearch.value.trim() : '');
         return;
     }
 
@@ -834,11 +826,11 @@ async function loadSavedContacts() {
 
     if (accountsRes.data) {
         accountsRes.data.forEach((acc) => {
-            const item = contactMap.get(acc.phone_number);
-            if (item) {
-                item.avatarUrl = acc.avatar_url || '';
-                item.isOnline = Boolean(acc.is_online) && isRecentPresence(acc.last_seen);
-                item.lastSeen = acc.last_seen || null;
+            const c = map.get(acc.phone_number);
+            if (c) {
+                c.avatarUrl = acc.avatar_url || '';
+                c.isOnline = Boolean(acc.is_online) && isOnlineFresh(acc.last_seen);
+                c.lastSeen = acc.last_seen || null;
             }
         });
     }
@@ -846,28 +838,28 @@ async function loadSavedContacts() {
     if (msgsRes.data) {
         msgsRes.data.forEach((m) => {
             if (m.is_call_signal) return;
-            const peerPhone = m.sender_phone === currentUserPhone ? m.receiver_phone : m.sender_phone;
-            const contact = contactMap.get(peerPhone);
-            if (!contact) return;
+            const peer = m.sender_phone === currentUserPhone ? m.receiver_phone : m.sender_phone;
+            const c = map.get(peer);
+            if (!c) return;
 
-            const msgTime = new Date(m.created_at).getTime() || 0;
-            if (msgTime > contact.lastActivityMs) {
-                contact.lastActivityMs = msgTime;
+            const ts = new Date(m.created_at).getTime() || 0;
+            if (ts > c.lastActivityMs) {
+                c.lastActivityMs = ts;
             }
 
-            const isUnreadIncoming =
+            const unread =
                 m.receiver_phone === currentUserPhone &&
-                peerPhone !== activeContactPhone &&
+                peer !== activeContactPhone &&
                 !m.read_at &&
                 !m.opened_at;
 
-            if (isUnreadIncoming) {
-                contact.unreadCount += 1;
+            if (unread) {
+                c.unreadCount += 1;
             }
         });
     }
 
-    contacts = Array.from(contactMap.values()).sort((a, b) => {
+    contacts = Array.from(map.values()).sort((a, b) => {
         if (b.lastActivityMs !== a.lastActivityMs) {
             return b.lastActivityMs - a.lastActivityMs;
         }
@@ -876,57 +868,57 @@ async function loadSavedContacts() {
 
     saveCachedContacts(currentUserPhone, contacts);
 
-    const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
-    updatePageTitleBadge(sumUnread);
+    const unreadTotal = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
+    setUnreadTitle(unreadTotal);
 
-    renderContacts(contactSearch ? contactSearch.value.trim() : '');
-    updateActiveChatHeader();
+    drawContactsList(contactSearch ? contactSearch.value.trim() : '');
+    syncChatHeader();
 }
 
-async function refreshContactsMeta() {
-    await loadSavedContacts();
-    updateReceiptsOnly();
+async function refreshContactsAndReceipts() {
+    await fetchContacts();
+    syncMessageReceipts();
 }
 
-function updateActiveChatHeader() {
+function syncChatHeader() {
     if (!activeContactPhone) return;
     const found = contacts.find((c) => c.phone === activeContactPhone);
-    const displayName = found ? found.name : activeContactPhone;
-    const presenceText = getPresenceText(found);
+    const title = found ? found.name : activeContactPhone;
+    const seen = presenceSummary(found);
 
-    renderAvatarElement(activeChatAvatarImg, activeChatAvatarFallback, found?.avatarUrl || '', displayName);
-    activeChatTitle.textContent = displayName;
-    activeChatSubtitle.textContent = presenceText
-        ? `${activeContactPhone} • ${presenceText}`
+    paintAvatar(activeChatAvatarImg, activeChatAvatarFallback, found?.avatarUrl || '', title);
+    activeChatTitle.textContent = title;
+    activeChatSubtitle.textContent = seen
+        ? `${activeContactPhone} • ${seen}`
         : `${activeContactPhone} • Opened items auto-delete after 10 minutes`;
 }
 
 addContactForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const contactName = normalizeName(newContactNameInput ? newContactNameInput.value : '');
-    const contactPhone = normalizePhone(newContactPhoneInput.value);
+    const name = cleanName(newContactNameInput ? newContactNameInput.value : '');
+    const phone = cleanPhone(newContactPhoneInput.value);
 
-    if (!contactPhone) return;
-    if (contactPhone === currentUserPhone) {
+    if (!phone) return;
+    if (phone === currentUserPhone) {
         alert('You cannot add your own phone number as a contact.');
         return;
     }
 
-    const addBtn = document.getElementById('addContactBtn');
-    if (addBtn) addBtn.disabled = true;
+    const saveBtn = document.getElementById('addContactBtn');
+    if (saveBtn) saveBtn.disabled = true;
 
     const { error } = await supabaseClient
         .from('genz_contacts')
         .upsert(
             [{
                 owner_phone: currentUserPhone,
-                contact_phone: contactPhone,
-                contact_name: contactName || contactPhone
+                contact_phone: phone,
+                contact_name: name || phone
             }],
             { onConflict: 'owner_phone,contact_phone' }
         );
 
-    if (addBtn) addBtn.disabled = false;
+    if (saveBtn) saveBtn.disabled = false;
 
     if (error) {
         alert('Failed to save contact: ' + error.message);
@@ -935,40 +927,40 @@ addContactForm.addEventListener('submit', async (e) => {
 
     if (newContactNameInput) newContactNameInput.value = '';
     newContactPhoneInput.value = '';
-    await loadSavedContacts();
-    await selectContact(contactPhone);
+    await fetchContacts();
+    await chooseContact(phone);
 });
 
 if (contactSearch) {
     contactSearch.addEventListener('input', (e) => {
-        renderContacts(e.target.value.trim());
+        drawContactsList(e.target.value.trim());
     });
 }
 
-function renderContacts(filterText = '') {
+function drawContactsList(filter = '') {
     contactsList.innerHTML = '';
-    const query = filterText.toLowerCase();
+    const q = filter.toLowerCase();
 
-    const filtered = contacts.filter((c) =>
-        c.phone.toLowerCase().includes(query) ||
-        c.name.toLowerCase().includes(query)
+    const list = contacts.filter((c) =>
+        c.phone.toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q)
     );
 
-    if (filtered.length === 0) {
+    if (list.length === 0) {
         contactsList.innerHTML = '<li class="contact-item"><span class="contact-tag">No saved contacts yet. Add a name and number above.</span></li>';
         return;
     }
 
-    filtered.forEach((c) => {
+    list.forEach((c) => {
         const li = document.createElement('li');
         li.className = `contact-item ${c.phone === activeContactPhone ? 'active' : ''}`;
 
         const avatarHtml = c.avatarUrl
             ? `<img src="${c.avatarUrl}" alt="${escapeHtml(c.name)}" class="contact-avatar-img">`
-            : `<span class="contact-avatar-fallback">${escapeHtml(getInitials(c.name))}</span>`;
+            : `<span class="contact-avatar-fallback">${escapeHtml(initialsOf(c.name))}</span>`;
 
-        const statusLabel = c.isOnline ? 'Online' : formatLastSeen(c.lastSeen);
-        const unreadBadgeHtml = c.unreadCount > 0 && c.phone !== activeContactPhone
+        const seenText = c.isOnline ? 'Online' : formatSeenLabel(c.lastSeen);
+        const badgeHtml = c.unreadCount > 0 && c.phone !== activeContactPhone
             ? `<span class="unread-badge">${c.unreadCount}</span>`
             : '';
 
@@ -977,20 +969,20 @@ function renderContacts(filterText = '') {
                 ${avatarHtml}
                 <div class="contact-meta">
                     <strong class="contact-title">${escapeHtml(c.name)}</strong>
-                    <small class="contact-sub">${escapeHtml(c.phone)} • ${escapeHtml(statusLabel)}</small>
+                    <small class="contact-sub">${escapeHtml(c.phone)} • ${escapeHtml(seenText)}</small>
                 </div>
             </div>
             <div class="contact-right">
-                ${unreadBadgeHtml}
+                ${badgeHtml}
                 <span class="contact-tag">${c.isOnline ? '●' : 'Chat'}</span>
             </div>
         `;
-        li.addEventListener('click', () => selectContact(c.phone));
+        li.addEventListener('click', () => chooseContact(c.phone));
         contactsList.appendChild(li);
     });
 }
 
-async function selectContact(phone) {
+async function chooseContact(phone) {
     activeContactPhone = phone;
 
     contacts = contacts.map((c) =>
@@ -998,38 +990,38 @@ async function selectContact(phone) {
     );
     saveCachedContacts(currentUserPhone, contacts);
 
-    const sumUnread = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
-    updatePageTitleBadge(sumUnread);
+    const unreadTotal = contacts.reduce((acc, item) => acc + (item.unreadCount || 0), 0);
+    setUnreadTitle(unreadTotal);
 
-    updateComposerAndCallState();
+    syncControlsState();
     messageInput.focus();
 
-    updateActiveChatHeader();
-    renderContacts(contactSearch ? contactSearch.value.trim() : '');
-    showChatView();
-    restoreCachedMessages(currentUserPhone, phone);
+    syncChatHeader();
+    drawContactsList(contactSearch ? contactSearch.value.trim() : '');
+    openChatPane();
+    loadCachedMessages(currentUserPhone, phone);
 
-    await fetchConversation();
-    await loadSavedContacts();
+    await fetchMessages();
+    await fetchContacts();
 }
 
-async function fetchConversation() {
+async function fetchMessages() {
     if (!activeContactPhone) return;
-    if (isFetchingConversation) {
-        pendingConversationRefresh = true;
+    if (isLoadingConversation) {
+        hasQueuedConversationLoad = true;
         return;
     }
 
-    isFetchingConversation = true;
-    const peerAtStart = activeContactPhone;
-    updateComposerAndCallState();
+    isLoadingConversation = true;
+    const peerPhone = activeContactPhone;
+    syncControlsState();
 
     try {
         const { data, error } = await supabaseClient
             .from('genz_messages')
             .select('*')
             .or(
-                `and(sender_phone.eq.${currentUserPhone},receiver_phone.eq.${peerAtStart}),and(sender_phone.eq.${peerAtStart},receiver_phone.eq.${currentUserPhone})`
+                `and(sender_phone.eq.${currentUserPhone},receiver_phone.eq.${peerPhone}),and(sender_phone.eq.${peerPhone},receiver_phone.eq.${currentUserPhone})`
             )
             .order('created_at', { ascending: true })
             .limit(80);
@@ -1039,103 +1031,108 @@ async function fetchConversation() {
             return;
         }
 
-        if (activeContactPhone !== peerAtStart) return;
+        if (activeContactPhone !== peerPhone) return;
 
-        const now = Date.now();
-        const validMessages = [];
+        const nowMs = Date.now();
+        const freshRows = [];
         const expiredIds = [];
-        const unreadToMark = [];
+        const markOpenedRows = [];
 
-        for (const msg of (data || [])) {
-            if (msg.is_call_signal) continue;
+        for (const row of (data || [])) {
+            if (row.is_call_signal) continue;
 
-            if (msg.expires_at && new Date(msg.expires_at).getTime() <= now) {
-                expiredIds.push(msg.id);
+            if (row.expires_at && new Date(row.expires_at).getTime() <= nowMs) {
+                expiredIds.push(row.id);
                 continue;
             }
 
-            if (msg.receiver_phone === currentUserPhone && !document.hidden && (!msg.expires_at || !msg.read_at)) {
-                const openedAtIso = msg.opened_at || new Date(now).toISOString();
-                const expiresAtIso = msg.expires_at || new Date(now + TEN_MINUTES_MS).toISOString();
-                const readAtIso = msg.read_at || new Date(now).toISOString();
+            if (row.receiver_phone === currentUserPhone && !document.hidden && (!row.expires_at || !row.read_at)) {
+                const openedAt = row.opened_at || new Date(nowMs).toISOString();
+                const expiresAt = row.expires_at || new Date(nowMs + TEN_MINUTES_MS).toISOString();
+                const readAt = row.read_at || new Date(nowMs).toISOString();
 
-                msg.opened_at = openedAtIso;
-                msg.expires_at = expiresAtIso;
-                msg.read_at = readAtIso;
+                row.opened_at = openedAt;
+                row.expires_at = expiresAt;
+                row.read_at = readAt;
 
-                unreadToMark.push({
-                    id: msg.id,
-                    opened_at: openedAtIso,
-                    expires_at: expiresAtIso,
-                    read_at: readAtIso
+                markOpenedRows.push({
+                    id: row.id,
+                    opened_at: openedAt,
+                    expires_at: expiresAt,
+                    read_at: readAt
                 });
             }
 
-            validMessages.push(msg);
+            freshRows.push(row);
         }
 
-        const stillPendingOptimistic = activeMessages.filter((m) =>
+        const pendingTemp = messages.filter((m) =>
             String(m.id).startsWith('temp_') &&
             m.sender_phone === currentUserPhone &&
-            m.receiver_phone === peerAtStart &&
-            !validMessages.some((dbMsg) => dbMsg.message_text === m.message_text && Math.abs(new Date(dbMsg.created_at).getTime() - new Date(m.created_at).getTime()) < 15000)
+            m.receiver_phone === peerPhone &&
+            !freshRows.some((dbRow) =>
+                dbRow.message_text === m.message_text &&
+                Math.abs(new Date(dbRow.created_at).getTime() - new Date(m.created_at).getTime()) < 15000
+            )
         );
 
-        activeMessages = [...validMessages, ...stillPendingOptimistic];
-        saveCachedMessages(currentUserPhone, peerAtStart, validMessages);
-        renderMessages();
+        messages = [...freshRows, ...pendingTemp];
+        saveCachedMessages(currentUserPhone, peerPhone, freshRows);
+        drawMessagesFeed();
 
         if (expiredIds.length > 0) {
             await supabaseClient.from('genz_messages').delete().in('id', expiredIds);
         }
 
-        if (unreadToMark.length > 0) {
-            const ids = unreadToMark.map((item) => item.id);
+        if (markOpenedRows.length > 0) {
+            const ids = markOpenedRows.map((x) => x.id);
             await supabaseClient
                 .from('genz_messages')
                 .update({
-                    opened_at: unreadToMark[0].opened_at,
-                    expires_at: unreadToMark[0].expires_at,
-                    read_at: unreadToMark[0].read_at
+                    opened_at: markOpenedRows[0].opened_at,
+                    expires_at: markOpenedRows[0].expires_at,
+                    read_at: markOpenedRows[0].read_at
                 })
                 .in('id', ids);
         }
     } finally {
-        isFetchingConversation = false;
-        if (pendingConversationRefresh) {
-            pendingConversationRefresh = false;
-            fetchConversation();
+        isLoadingConversation = false;
+        if (hasQueuedConversationLoad) {
+            hasQueuedConversationLoad = false;
+            fetchMessages();
         }
     }
 }
+
 messageForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
     if (!text || !activeContactPhone) return;
 
-    const targetPeer = activeContactPhone;
+    const peer = activeContactPhone;
     const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const nowIso = new Date().toISOString();
-    const optimisticMsg = {
+
+    const optimistic = {
         id: tempId,
         sender_phone: currentUserPhone,
-        receiver_phone: targetPeer,
+        receiver_phone: peer,
         message_text: text,
         created_at: nowIso,
         delivered_at: nowIso
     };
 
-    activeMessages = [...activeMessages, optimisticMsg];
-    renderMessages();
+    messages = [...messages, optimistic];
+    drawMessagesFeed();
 
     messageInput.value = '';
     messageInput.focus();
 
-    const { data: insertedRow, error } = await supabaseClient
+    const { data: savedRow, error } = await supabaseClient
         .from('genz_messages')
         .insert([{
             sender_phone: currentUserPhone,
-            receiver_phone: targetPeer,
+            receiver_phone: peer,
             message_text: text,
             delivered_at: nowIso
         }])
@@ -1143,19 +1140,19 @@ messageForm.addEventListener('submit', async (e) => {
         .maybeSingle();
 
     if (error) {
-        activeMessages = activeMessages.filter((m) => m.id !== tempId);
-        renderMessages();
+        messages = messages.filter((m) => m.id !== tempId);
+        drawMessagesFeed();
         alert('Failed to send message: ' + error.message);
         return;
     }
 
-    if (insertedRow && activeContactPhone === targetPeer) {
-        activeMessages = activeMessages.map((m) => (m.id === tempId ? insertedRow : m));
-        saveCachedMessages(currentUserPhone, targetPeer, activeMessages);
-        renderMessages();
+    if (savedRow && activeContactPhone === peer) {
+        messages = messages.map((m) => (m.id === tempId ? savedRow : m));
+        saveCachedMessages(currentUserPhone, peer, messages);
+        drawMessagesFeed();
     }
 
-    loadSavedContacts();
+    fetchContacts();
 });
 
 attachBtn.addEventListener('click', () => {
@@ -1167,21 +1164,21 @@ attachmentFileInput.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     if (!file || !activeContactPhone) return;
 
-    const targetPeer = activeContactPhone;
+    const peer = activeContactPhone;
 
     try {
-        let filePayload = '';
-        let mimeType = file.type || 'application/octet-stream';
+        let payload = '';
+        let mime = file.type || 'application/octet-stream';
 
         if (file.type && file.type.startsWith('image/')) {
-            filePayload = await compressAttachmentImage(file);
-            mimeType = 'image/jpeg';
+            payload = await shrinkPhoto(file);
+            mime = 'image/jpeg';
         } else {
             if (file.size > 1500000) {
                 alert('Please choose a document smaller than 1.5 MB so chat stays fast.');
                 return;
             }
-            filePayload = await new Promise((resolve, reject) => {
+            payload = await new Promise((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onload = () => resolve(String(reader.result || ''));
                 reader.onerror = reject;
@@ -1191,49 +1188,50 @@ attachmentFileInput.addEventListener('change', async (e) => {
 
         const tempId = `temp_file_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const nowIso = new Date().toISOString();
-        const optimisticFileMsg = {
+
+        const optimisticFile = {
             id: tempId,
             sender_phone: currentUserPhone,
-            receiver_phone: targetPeer,
+            receiver_phone: peer,
             message_text: file.name,
-            file_data: filePayload,
+            file_data: payload,
             file_name: file.name,
-            file_type: mimeType,
+            file_type: mime,
             created_at: nowIso,
             delivered_at: nowIso
         };
 
-        activeMessages = [...activeMessages, optimisticFileMsg];
-        renderMessages();
+        messages = [...messages, optimisticFile];
+        drawMessagesFeed();
 
-        const { data: insertedFileRow, error } = await supabaseClient
+        const { data: savedFile, error } = await supabaseClient
             .from('genz_messages')
             .insert([{
                 sender_phone: currentUserPhone,
-                receiver_phone: targetPeer,
+                receiver_phone: peer,
                 message_text: file.name,
-                file_data: filePayload,
+                file_data: payload,
                 file_name: file.name,
-                file_type: mimeType,
+                file_type: mime,
                 delivered_at: nowIso
             }])
             .select('*')
             .maybeSingle();
 
         if (error) {
-            activeMessages = activeMessages.filter((m) => m.id !== tempId);
-            renderMessages();
+            messages = messages.filter((m) => m.id !== tempId);
+            drawMessagesFeed();
             alert('Failed to send file: ' + error.message);
             return;
         }
 
-        if (insertedFileRow && activeContactPhone === targetPeer) {
-            activeMessages = activeMessages.map((m) => (m.id === tempId ? insertedFileRow : m));
-            saveCachedMessages(currentUserPhone, targetPeer, activeMessages);
-            renderMessages();
+        if (savedFile && activeContactPhone === peer) {
+            messages = messages.map((m) => (m.id === tempId ? savedFile : m));
+            saveCachedMessages(currentUserPhone, peer, messages);
+            drawMessagesFeed();
         }
 
-        loadSavedContacts();
+        fetchContacts();
     } catch (_) {
         alert('Could not attach this file.');
     } finally {
@@ -1241,96 +1239,95 @@ attachmentFileInput.addEventListener('change', async (e) => {
     }
 });
 
-// Downsample & encode clean 16kHz mono WAV
-function downsampleAndEncodeWav(sampleChunks, inputRate, targetRate = 16000) {
-    let totalLength = 0;
-    for (const chunk of sampleChunks) totalLength += chunk.length;
-    if (totalLength === 0) return '';
+function buildWavDataUrl(chunks, inputRate, targetRate = 16000) {
+    let total = 0;
+    for (const part of chunks) total += part.length;
+    if (total === 0) return '';
 
-    const merged = new Float32Array(totalLength);
-    let offset = 0;
-    for (const chunk of sampleChunks) {
-        merged.set(chunk, offset);
-        offset += chunk.length;
+    const merged = new Float32Array(total);
+    let cursor = 0;
+    for (const part of chunks) {
+        merged.set(part, cursor);
+        cursor += part.length;
     }
 
-    let pcmData = merged;
-    const finalRate = Math.min(inputRate || targetRate, targetRate);
-    if (inputRate && inputRate > finalRate) {
-        const ratio = inputRate / finalRate;
-        const outLength = Math.floor(merged.length / ratio);
-        const downsampled = new Float32Array(outLength);
-        for (let i = 0; i < outLength; i++) {
-            downsampled[i] = merged[Math.floor(i * ratio)];
+    let pcm = merged;
+    const rate = Math.min(inputRate || targetRate, targetRate);
+    if (inputRate && inputRate > rate) {
+        const ratio = inputRate / rate;
+        const len = Math.floor(merged.length / ratio);
+        const resampled = new Float32Array(len);
+        for (let i = 0; i < len; i++) {
+            resampled[i] = merged[Math.floor(i * ratio)];
         }
-        pcmData = downsampled;
+        pcm = resampled;
     }
 
-    const buffer = new ArrayBuffer(44 + pcmData.length * 2);
-    const view = new DataView(buffer);
+    const buf = new ArrayBuffer(44 + pcm.length * 2);
+    const view = new DataView(buf);
 
-    function writeString(pos, str) {
+    function writeAscii(pos, str) {
         for (let i = 0; i < str.length; i++) {
             view.setUint8(pos + i, str.charCodeAt(i));
         }
     }
 
-    writeString(0, 'RIFF');
-    view.setUint32(4, 36 + pcmData.length * 2, true);
-    writeString(8, 'WAVE');
-    writeString(12, 'fmt ');
+    writeAscii(0, 'RIFF');
+    view.setUint32(4, 36 + pcm.length * 2, true);
+    writeAscii(8, 'WAVE');
+    writeAscii(12, 'fmt ');
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
     view.setUint16(22, 1, true);
-    view.setUint32(24, finalRate, true);
-    view.setUint32(28, finalRate * 2, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
     view.setUint16(32, 2, true);
     view.setUint16(34, 16, true);
-    writeString(36, 'data');
-    view.setUint32(40, pcmData.length * 2, true);
+    writeAscii(36, 'data');
+    view.setUint32(40, pcm.length * 2, true);
 
-    let pcmOffset = 44;
-    for (let i = 0; i < pcmData.length; i++) {
-        const clamped = Math.max(-1, Math.min(1, pcmData[i]));
-        const intSample = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-        view.setInt16(pcmOffset, intSample, true);
-        pcmOffset += 2;
+    let offset = 44;
+    for (let i = 0; i < pcm.length; i++) {
+        const s = Math.max(-1, Math.min(1, pcm[i]));
+        const sample = s < 0 ? s * 0x8000 : s * 0x7fff;
+        view.setInt16(offset, sample, true);
+        offset += 2;
     }
 
-    const bytes = new Uint8Array(buffer);
-    let binary = '';
-    const step = 8192;
-    for (let i = 0; i < bytes.length; i += step) {
-        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const block = 8192;
+    for (let i = 0; i < bytes.length; i += block) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + block));
     }
 
-    return 'data:audio/wav;base64,' + btoa(binary);
+    return 'data:audio/wav;base64,' + btoa(bin);
 }
 
-function formatClockSec(sec) {
+function formatSec(sec) {
     const clean = Math.max(0, Math.floor(Number(sec) || 0));
-    const mins = Math.floor(clean / 60);
-    const secs = clean % 60;
-    return `${mins}:${String(secs).padStart(2, '0')}`;
+    const m = Math.floor(clean / 60);
+    const s = clean % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-function resetVnUiForId(msgId, totalSec = 0) {
-    const container = messagesFeed.querySelector(`[data-vn-id="${msgId}"]`);
-    if (!container) return;
-    const btn = container.querySelector('.vn-play-btn');
-    const seek = container.querySelector('.vn-seek');
-    const timeEl = container.querySelector('.vn-time');
+function resetVnRowUi(msgId, dur = 0) {
+    const el = messagesFeed.querySelector(`[data-vn-id="${msgId}"]`);
+    if (!el) return;
+    const btn = el.querySelector('.vn-play-btn');
+    const seek = el.querySelector('.vn-seek');
+    const time = el.querySelector('.vn-time');
     if (btn && !btn.disabled) btn.textContent = 'Play';
     if (seek) seek.value = '0';
-    if (timeEl) timeEl.textContent = `0:00 / ${formatClockSec(totalSec)}`;
+    if (time) time.textContent = `0:00 / ${formatSec(dur)}`;
 }
 
-function stopCurrentVoicePlayback(resetSeek = true) {
-    if (activeVnUiTimer) {
-        clearInterval(activeVnUiTimer);
-        activeVnUiTimer = null;
+function haltVoicePlayback(resetUi = true) {
+    if (activeVnTicker) {
+        clearInterval(activeVnTicker);
+        activeVnTicker = null;
     }
-    const prevId = activeVnMsgId;
+    const prevId = activeVnId;
     const prevDur = activeVnBuffer ? activeVnBuffer.duration : 0;
 
     if (activeVnSource) {
@@ -1342,105 +1339,102 @@ function stopCurrentVoicePlayback(resetSeek = true) {
         activeVnSource = null;
     }
 
-    activeVnMsgId = null;
+    activeVnId = null;
     activeVnBuffer = null;
-    activeVnStartTime = 0;
-    activeVnOffsetSec = 0;
+    activeVnStartedAt = 0;
+    activeVnOffset = 0;
 
-    if (prevId && resetSeek) {
-        resetVnUiForId(prevId, prevDur);
+    if (prevId && resetUi) {
+        resetVnRowUi(prevId, prevDur);
     }
 }
 
-// Auto-download / decode WAV buffer in background as soon as message appears
-function decodeVoiceDataUrl(msgId, dataUrl) {
+function decodeVoiceBuffer(msgId, dataUrl) {
     if (!msgId || !dataUrl) return Promise.resolve(null);
-    if (decodedAudioCache.has(msgId)) {
-        return Promise.resolve(decodedAudioCache.get(msgId));
+    if (decodedBufferCache.has(msgId)) {
+        return Promise.resolve(decodedBufferCache.get(msgId));
     }
-    if (decodingAudioPromises.has(msgId)) {
-        return decodingAudioPromises.get(msgId);
+    if (decodingInFlight.has(msgId)) {
+        return decodingInFlight.get(msgId);
     }
 
-    const promise = (async () => {
+    const task = (async () => {
         try {
-            const base64Part = dataUrl.split(',')[1];
-            if (!base64Part) return null;
+            const b64 = dataUrl.split(',')[1];
+            if (!b64) return null;
 
-            const binaryStr = atob(base64Part);
-            const len = binaryStr.length;
-            const arrayBuffer = new ArrayBuffer(len);
-            const view = new Uint8Array(arrayBuffer);
-            for (let i = 0; i < len; i++) {
-                view[i] = binaryStr.charCodeAt(i);
+            const raw = atob(b64);
+            const arr = new Uint8Array(raw.length);
+            for (let i = 0; i < raw.length; i++) {
+                arr[i] = raw.charCodeAt(i);
             }
 
-            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-            if (!AudioContextClass) return null;
-            const tempCtx = audioCtx || new AudioContextClass();
-            if (!audioCtx) audioCtx = tempCtx;
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return null;
+            const ctx = audioCtx || new Ctx();
+            if (!audioCtx) audioCtx = ctx;
 
-            const audioBuffer = await tempCtx.decodeAudioData(arrayBuffer.slice(0));
-            decodedAudioCache.set(msgId, audioBuffer);
-            return audioBuffer;
+            const audioBuf = await ctx.decodeAudioData(arr.buffer.slice(0));
+            decodedBufferCache.set(msgId, audioBuf);
+            return audioBuf;
         } catch (_) {
             return null;
         } finally {
-            decodingAudioPromises.delete(msgId);
+            decodingInFlight.delete(msgId);
         }
     })();
 
-    decodingAudioPromises.set(msgId, promise);
-    return promise;
+    decodingInFlight.set(msgId, task);
+    return task;
 }
 
-function startBufferPlaybackFrom(msgId, audioBuffer, offsetSec) {
-    const ctx = ensureAudioContextUnlocked();
-    if (!ctx || !audioBuffer) return;
+function playDecodedVoice(msgId, audioBuf, startSec) {
+    const ctx = getAudioContext();
+    if (!ctx || !audioBuf) return;
 
-    const clampedOffset = Math.max(0, Math.min(offsetSec || 0, Math.max(0, audioBuffer.duration - 0.05)));
-    stopCurrentVoicePlayback(false);
+    const safeStart = Math.max(0, Math.min(startSec || 0, Math.max(0, audioBuf.duration - 0.05)));
+    haltVoicePlayback(false);
 
-    const source = ctx.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(ctx.destination);
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(ctx.destination);
 
-    activeVnSource = source;
-    activeVnMsgId = msgId;
-    activeVnBuffer = audioBuffer;
-    activeVnOffsetSec = clampedOffset;
-    activeVnStartTime = ctx.currentTime;
+    activeVnSource = src;
+    activeVnId = msgId;
+    activeVnBuffer = audioBuf;
+    activeVnOffset = safeStart;
+    activeVnStartedAt = ctx.currentTime;
 
-    const container = messagesFeed.querySelector(`[data-vn-id="${msgId}"]`);
-    const btn = container?.querySelector('.vn-play-btn');
-    const seek = container?.querySelector('.vn-seek');
-    const timeEl = container?.querySelector('.vn-time');
+    const row = messagesFeed.querySelector(`[data-vn-id="${msgId}"]`);
+    const btn = row?.querySelector('.vn-play-btn');
+    const seek = row?.querySelector('.vn-seek');
+    const time = row?.querySelector('.vn-time');
     if (btn) {
         btn.disabled = false;
         btn.textContent = 'Stop';
     }
 
-    source.onended = () => {
-        if (activeVnSource === source) {
-            stopCurrentVoicePlayback(true);
+    src.onended = () => {
+        if (activeVnSource === src) {
+            haltVoicePlayback(true);
         }
     };
 
-    source.start(0, clampedOffset);
+    src.start(0, safeStart);
 
-    activeVnUiTimer = setInterval(() => {
-        if (!activeVnBuffer || activeVnMsgId !== msgId) return;
-        const elapsed = activeVnOffsetSec + (ctx.currentTime - activeVnStartTime);
-        const dur = activeVnBuffer.duration || 0;
-        if (elapsed >= dur) {
-            stopCurrentVoicePlayback(true);
+    activeVnTicker = setInterval(() => {
+        if (!activeVnBuffer || activeVnId !== msgId) return;
+        const pos = activeVnOffset + (ctx.currentTime - activeVnStartedAt);
+        const total = activeVnBuffer.duration || 0;
+        if (pos >= total) {
+            haltVoicePlayback(true);
             return;
         }
-        if (seek && dur > 0) {
-            seek.value = String(Math.min(1000, Math.round((elapsed / dur) * 1000)));
+        if (seek && total > 0) {
+            seek.value = String(Math.min(1000, Math.round((pos / total) * 1000)));
         }
-        if (timeEl) {
-            timeEl.textContent = `${formatClockSec(elapsed)} / ${formatClockSec(dur)}`;
+        if (time) {
+            time.textContent = `${formatSec(pos)} / ${formatSec(total)}`;
         }
     }, 80);
 }
@@ -1448,11 +1442,11 @@ function startBufferPlaybackFrom(msgId, audioBuffer, offsetSec) {
 voiceRecordBtn.addEventListener('click', async () => {
     if (!activeContactPhone) return;
 
-    if (!isRecordingVoice) {
+    if (!isRecording) {
         try {
-            stopCurrentVoicePlayback(true);
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            if (!AudioCtx || !navigator.mediaDevices?.getUserMedia) {
+            haltVoicePlayback(true);
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx || !navigator.mediaDevices?.getUserMedia) {
                 alert('Voice recording is not supported on this browser.');
                 return;
             }
@@ -1467,172 +1461,167 @@ voiceRecordBtn.addEventListener('click', async () => {
                 video: false
             });
 
-            const recCtx = new AudioCtx();
+            const recCtx = new Ctx();
             if (recCtx.state === 'suspended') {
                 await recCtx.resume().catch(() => {});
             }
 
-            const source = recCtx.createMediaStreamSource(stream);
-            const processor = recCtx.createScriptProcessor(4096, 1, 1);
-            const gainMute = recCtx.createGain();
-            gainMute.gain.value = 0;
+            const src = recCtx.createMediaStreamSource(stream);
+            const proc = recCtx.createScriptProcessor(4096, 1, 1);
+            const silent = recCtx.createGain();
+            silent.gain.value = 0;
 
-            voiceSamples = [];
-            voiceSampleRate = recCtx.sampleRate || 16000;
-            voiceSeconds = 0;
+            recChunks = [];
+            recSampleRate = recCtx.sampleRate || 16000;
+            recSeconds = 0;
 
-            processor.onaudioprocess = (ev) => {
-                if (!isRecordingVoice) return;
-                const input = ev.inputBuffer.getChannelData(0);
-                voiceSamples.push(new Float32Array(input));
+            proc.onaudioprocess = (ev) => {
+                if (!isRecording) return;
+                recChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
             };
 
-            source.connect(processor);
-            processor.connect(gainMute);
-            gainMute.connect(recCtx.destination);
+            src.connect(proc);
+            proc.connect(silent);
+            silent.connect(recCtx.destination);
 
-            voiceStream = stream;
-            voiceAudioCtx = recCtx;
-            voiceSourceNode = source;
-            voiceScriptNode = processor;
-            isRecordingVoice = true;
+            recStream = stream;
+            recAudioCtx = recCtx;
+            recSource = src;
+            recProcessor = proc;
+            isRecording = true;
 
             voiceRecordBtn.textContent = 'Stop 0:00';
             voiceRecordBtn.classList.add('recording');
 
-            voiceTimerInterval = setInterval(() => {
-                voiceSeconds += 1;
-                const mins = Math.floor(voiceSeconds / 60);
-                const secs = voiceSeconds % 60;
-                voiceRecordBtn.textContent = `Stop ${mins}:${String(secs).padStart(2, '0')}`;
+            recInterval = setInterval(() => {
+                recSeconds += 1;
+                const m = Math.floor(recSeconds / 60);
+                const s = recSeconds % 60;
+                voiceRecordBtn.textContent = `Stop ${m}:${String(s).padStart(2, '0')}`;
             }, 1000);
         } catch (_) {
             alert('Microphone permission is needed to record voice notes.');
         }
     } else {
-        await finalizeVoiceRecording(true);
+        await finishVoiceRecording(true);
     }
 });
 
-async function finalizeVoiceRecording(shouldSend) {
-    if (voiceTimerInterval) {
-        clearInterval(voiceTimerInterval);
-        voiceTimerInterval = null;
+async function finishVoiceRecording(sendIt) {
+    if (recInterval) {
+        clearInterval(recInterval);
+        recInterval = null;
     }
 
-    const capturedSamples = [...voiceSamples];
-    const capturedRate = voiceSampleRate;
-    const targetPeer = activeContactPhone;
+    const samples = [...recChunks];
+    const rate = recSampleRate;
+    const peer = activeContactPhone;
 
-    isRecordingVoice = false;
-    voiceSamples = [];
-    voiceSeconds = 0;
+    isRecording = false;
+    recChunks = [];
+    recSeconds = 0;
     voiceRecordBtn.textContent = 'Mic';
     voiceRecordBtn.classList.remove('recording');
 
-    try { voiceScriptNode?.disconnect(); } catch (_) {}
-    try { voiceSourceNode?.disconnect(); } catch (_) {}
-    try { voiceStream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
-    try { await voiceAudioCtx?.close(); } catch (_) {}
+    try { recProcessor?.disconnect(); } catch (_) {}
+    try { recSource?.disconnect(); } catch (_) {}
+    try { recStream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    try { await recAudioCtx?.close(); } catch (_) {}
 
-    voiceScriptNode = null;
-    voiceSourceNode = null;
-    voiceStream = null;
-    voiceAudioCtx = null;
+    recProcessor = null;
+    recSource = null;
+    recStream = null;
+    recAudioCtx = null;
 
-    if (!shouldSend || !targetPeer || capturedSamples.length === 0) return;
+    if (!sendIt || !peer || samples.length === 0) return;
 
-    const wavDataUrl = downsampleAndEncodeWav(capturedSamples, capturedRate, 16000);
-    if (!wavDataUrl || wavDataUrl.length < 200) {
+    const wavUrl = buildWavDataUrl(samples, rate, 16000);
+    if (!wavUrl || wavUrl.length < 200) {
         alert('Voice note was too short. Please speak for at least 1 second.');
         return;
     }
 
     const tempId = `temp_vn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const nowIso = new Date().toISOString();
+
     const optimisticVn = {
         id: tempId,
         sender_phone: currentUserPhone,
-        receiver_phone: targetPeer,
+        receiver_phone: peer,
         message_text: 'Voice note',
-        audio_data: wavDataUrl,
+        audio_data: wavUrl,
         created_at: nowIso,
         delivered_at: nowIso
     };
 
-    activeMessages = [...activeMessages, optimisticVn];
-    renderMessages();
+    messages = [...messages, optimisticVn];
+    drawMessagesFeed();
 
-    const { data: insertedVn, error } = await supabaseClient
+    const { data: savedVn, error } = await supabaseClient
         .from('genz_messages')
         .insert([{
             sender_phone: currentUserPhone,
-            receiver_phone: targetPeer,
+            receiver_phone: peer,
             message_text: 'Voice note',
-            audio_data: wavDataUrl,
+            audio_data: wavUrl,
             delivered_at: nowIso
         }])
         .select('*')
         .maybeSingle();
 
     if (error) {
-        activeMessages = activeMessages.filter((m) => m.id !== tempId);
-        renderMessages();
+        messages = messages.filter((m) => m.id !== tempId);
+        drawMessagesFeed();
         alert('Failed to send voice note: ' + error.message);
         return;
     }
 
-    if (insertedVn && activeContactPhone === targetPeer) {
-        const cachedBuf = decodedAudioCache.get(tempId);
-        if (cachedBuf) {
-            decodedAudioCache.set(String(insertedVn.id), cachedBuf);
+    if (savedVn && activeContactPhone === peer) {
+        const cached = decodedBufferCache.get(tempId);
+        if (cached) {
+            decodedBufferCache.set(String(savedVn.id), cached);
         }
-        activeMessages = activeMessages.map((m) => (m.id === tempId ? insertedVn : m));
-        saveCachedMessages(currentUserPhone, targetPeer, activeMessages);
-        renderMessages();
+        messages = messages.map((m) => (m.id === tempId ? savedVn : m));
+        saveCachedMessages(currentUserPhone, peer, messages);
+        drawMessagesFeed();
     }
 
-    loadSavedContacts();
+    fetchContacts();
 }
-
-function stopVoiceRecording(shouldSend) {
-    finalizeVoiceRecording(Boolean(shouldSend)).catch(() => {});
-}
-
-async function sendCallSignal(targetPhone, payloadObj) {
+async function postSignal(targetPhone, payload) {
     const expiresAt = new Date(Date.now() + 60000).toISOString();
     await supabaseClient
         .from('genz_messages')
         .insert([{
             sender_phone: currentUserPhone,
             receiver_phone: targetPhone,
-            message_text: JSON.stringify(payloadObj),
+            message_text: JSON.stringify(payload),
             is_call_signal: true,
             expires_at: expiresAt
         }]);
 }
 
-async function deleteSignalRow(signalId) {
+async function removeSignalRow(signalId) {
     if (!signalId) return;
     await supabaseClient.from('genz_messages').delete().eq('id', signalId);
 }
 
-function ensureRemoteAudioElement() {
-    if (!remoteAudioEl) {
-        remoteAudioEl = document.createElement('audio');
-        remoteAudioEl.autoplay = true;
-        remoteAudioEl.playsInline = true;
-        remoteAudioEl.controls = false;
-        remoteAudioEl.muted = false;
-        remoteAudioEl.volume = 1.0;
-        document.body.appendChild(remoteAudioEl);
+function ensureCallAudioSink() {
+    if (!remoteAudio) {
+        remoteAudio = document.createElement('audio');
+        remoteAudio.autoplay = true;
+        remoteAudio.playsInline = true;
+        remoteAudio.controls = false;
+        remoteAudio.muted = false;
+        remoteAudio.volume = 1.0;
+        document.body.appendChild(remoteAudio);
     }
 }
 
-async function flushPendingIceCandidates(pc) {
-    if (!pc || !pc.remoteDescription || !pendingIceCandidates.length) return;
-    const queued = [...pendingIceCandidates];
-    pendingIceCandidates = [];
+async function drainIceQueue(pc) {
+    if (!pc || !pc.remoteDescription || !iceQueue.length) return;
+    const queued = [...iceQueue];
+    iceQueue = [];
     for (const cand of queued) {
         try {
             await pc.addIceCandidate(new RTCIceCandidate(cand));
@@ -1640,9 +1629,9 @@ async function flushPendingIceCandidates(pc) {
     }
 }
 
-async function createPeerConnection(peerPhone) {
-    ensureRemoteAudioElement();
-    pendingIceCandidates = [];
+async function setupPeerConnection(peerPhone) {
+    ensureCallAudioSink();
+    iceQueue = [];
     const pc = new RTCPeerConnection(RTC_CONFIG);
 
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -1653,23 +1642,23 @@ async function createPeerConnection(peerPhone) {
         },
         video: false
     });
-    localStream = stream;
+    callLocalStream = stream;
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
     pc.ontrack = (event) => {
-        ensureRemoteAudioElement();
+        ensureCallAudioSink();
         if (event.streams && event.streams[0]) {
-            remoteAudioEl.srcObject = event.streams[0];
+            remoteAudio.srcObject = event.streams[0];
         } else {
-            const inboundStream = new MediaStream([event.track]);
-            remoteAudioEl.srcObject = inboundStream;
+            const inbound = new MediaStream([event.track]);
+            remoteAudio.srcObject = inbound;
         }
-        remoteAudioEl.play().catch(() => {});
+        remoteAudio.play().catch(() => {});
     };
 
     pc.onicecandidate = async (event) => {
         if (event.candidate) {
-            await sendCallSignal(peerPhone, {
+            await postSignal(peerPhone, {
                 type: 'ice',
                 candidate: event.candidate
             });
@@ -1678,56 +1667,56 @@ async function createPeerConnection(peerPhone) {
 
     pc.onconnectionstatechange = () => {
         if (pc.connectionState === 'connected') {
-            stopRinging();
-            if (remoteAudioEl) remoteAudioEl.play().catch(() => {});
+            stopRingLoop();
+            if (remoteAudio) remoteAudio.play().catch(() => {});
             callStatusText.textContent = `Connected with ${peerPhone}`;
         } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-            cleanupCall();
+            teardownCall();
         }
     };
 
-    peerConnection = pc;
+    peerConn = pc;
     return pc;
 }
 
 callContactBtn.addEventListener('click', async () => {
-    if (!activeContactPhone || activeCallPeerPhone) return;
-    ensureAudioContextUnlocked();
+    if (!activeContactPhone || activeCallPhone) return;
+    getAudioContext();
     const target = activeContactPhone;
-    activeCallPeerPhone = target;
+    activeCallPhone = target;
 
     try {
-        const pc = await createPeerConnection(target);
+        const pc = await setupPeerConnection(target);
         const offer = await pc.createOffer({ offerToReceiveAudio: true });
         await pc.setLocalDescription(offer);
 
         callBanner.style.display = 'flex';
         acceptCallBtn.style.display = 'none';
         callStatusText.textContent = `Calling ${target}...`;
-        startRinging();
+        startRingLoop();
 
-        await sendCallSignal(target, {
+        await postSignal(target, {
             type: 'offer',
             sdp: offer
         });
     } catch (_) {
         alert('Could not start call. Please allow microphone access.');
-        cleanupCall();
+        teardownCall();
     }
 });
 
 acceptCallBtn.addEventListener('click', async () => {
-    if (!pendingIncomingCall) return;
-    ensureAudioContextUnlocked();
-    stopRinging();
-    const { senderPhone, sdp, signalId } = pendingIncomingCall;
-    pendingIncomingCall = null;
-    activeCallPeerPhone = senderPhone;
+    if (!incomingCallData) return;
+    getAudioContext();
+    stopRingLoop();
+    const { senderPhone, sdp, signalId } = incomingCallData;
+    incomingCallData = null;
+    activeCallPhone = senderPhone;
 
     try {
-        const pc = await createPeerConnection(senderPhone);
+        const pc = await setupPeerConnection(senderPhone);
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-        await flushPendingIceCandidates(pc);
+        await drainIceQueue(pc);
 
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
@@ -1735,110 +1724,111 @@ acceptCallBtn.addEventListener('click', async () => {
         acceptCallBtn.style.display = 'none';
         callStatusText.textContent = `Connected with ${senderPhone}`;
 
-        await sendCallSignal(senderPhone, {
+        await postSignal(senderPhone, {
             type: 'answer',
             sdp: answer
         });
-        await deleteSignalRow(signalId);
+        await removeSignalRow(signalId);
     } catch (_) {
-        cleanupCall();
+        teardownCall();
     }
 });
 
 hangupCallBtn.addEventListener('click', async () => {
-    const peer = activeCallPeerPhone || pendingIncomingCall?.senderPhone || '';
+    const peer = activeCallPhone || incomingCallData?.senderPhone || '';
     if (peer) {
-        await sendCallSignal(peer, { type: 'hangup' });
+        await postSignal(peer, { type: 'hangup' });
     }
-    cleanupCall();
+    teardownCall();
 });
 
-function cleanupCall() {
-    stopRinging();
-    pendingIncomingCall = null;
-    activeCallPeerPhone = '';
-    pendingIceCandidates = [];
+function teardownCall() {
+    stopRingLoop();
+    incomingCallData = null;
+    activeCallPhone = '';
+    iceQueue = [];
 
-    if (localStream) {
-        localStream.getTracks().forEach((t) => t.stop());
-        localStream = null;
+    if (callLocalStream) {
+        callLocalStream.getTracks().forEach((t) => t.stop());
+        callLocalStream = null;
     }
-    if (peerConnection) {
-        peerConnection.close();
-        peerConnection = null;
+    if (peerConn) {
+        peerConn.close();
+        peerConn = null;
     }
-    if (remoteAudioEl) {
-        remoteAudioEl.srcObject = null;
+    if (remoteAudio) {
+        remoteAudio.srcObject = null;
     }
     callBanner.style.display = 'none';
     acceptCallBtn.style.display = 'none';
     callStatusText.textContent = '';
 }
 
-async function handleIncomingCallSignal(row) {
+async function processCallSignal(row) {
     if (!row || row.receiver_phone !== currentUserPhone) return;
-    if (handledSignalIds.has(row.id)) return;
-    handledSignalIds.add(row.id);
+    if (seenSignalIds.has(row.id)) return;
+    seenSignalIds.add(row.id);
 
-    let data = null;
+    let payload = null;
     try {
-        data = JSON.parse(row.message_text || '{}');
+        payload = JSON.parse(row.message_text || '{}');
     } catch (_) {
         return;
     }
 
-    if (data.type === 'offer') {
-        pendingIncomingCall = {
+    if (payload.type === 'offer') {
+        incomingCallData = {
             senderPhone: row.sender_phone,
-            sdp: data.sdp,
+            sdp: payload.sdp,
             signalId: row.id
         };
         const peer = contacts.find((c) => c.phone === row.sender_phone);
-        const callerName = peer ? peer.name : row.sender_phone;
+        const caller = peer ? peer.name : row.sender_phone;
 
         callBanner.style.display = 'flex';
         acceptCallBtn.style.display = 'inline-block';
-        callStatusText.textContent = `Incoming call from ${callerName} (${row.sender_phone})...`;
-        startRinging();
-        playNotificationSound();
-        await showSystemNotification(`GENZ Chat • Incoming Call`, `${callerName} (${row.sender_phone}) is calling you`);
-    } else if (data.type === 'answer' && peerConnection) {
-        stopRinging();
-        await peerConnection.setRemoteDescription(new RTCSessionDescription(data.sdp));
-        await flushPendingIceCandidates(peerConnection);
-        if (remoteAudioEl) remoteAudioEl.play().catch(() => {});
+        callStatusText.textContent = `Incoming call from ${caller} (${row.sender_phone})...`;
+        startRingLoop();
+        playAlertTone();
+        await notifyUser(`GENZ Chat • Incoming Call`, `${caller} (${row.sender_phone}) is calling you`);
+    } else if (payload.type === 'answer' && peerConn) {
+        stopRingLoop();
+        await peerConn.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        await drainIceQueue(peerConn);
+        if (remoteAudio) remoteAudio.play().catch(() => {});
         callStatusText.textContent = `Connected with ${row.sender_phone}`;
-        await deleteSignalRow(row.id);
-    } else if (data.type === 'ice') {
-        if (peerConnection && peerConnection.remoteDescription) {
+        await removeSignalRow(row.id);
+    } else if (payload.type === 'ice') {
+        if (peerConn && peerConn.remoteDescription) {
             try {
-                await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
+                await peerConn.addIceCandidate(new RTCIceCandidate(payload.candidate));
             } catch (_) {}
-        } else if (data.candidate) {
-            pendingIceCandidates.push(data.candidate);
+        } else if (payload.candidate) {
+            iceQueue.push(payload.candidate);
         }
-        await deleteSignalRow(row.id);
-    } else if (data.type === 'hangup') {
-        await deleteSignalRow(row.id);
-        cleanupCall();
+        await removeSignalRow(row.id);
+    } else if (payload.type === 'hangup') {
+        await removeSignalRow(row.id);
+        teardownCall();
     }
 }
-async function editMessage(msg) {
+
+async function editSentMessage(msg) {
     if (!msg || msg.sender_phone !== currentUserPhone) return;
-    const updated = prompt('Edit your message:', msg.message_text);
-    if (updated === null) return;
+    const nextRaw = prompt('Edit your message:', msg.message_text);
+    if (nextRaw === null) return;
 
-    const cleanText = updated.trim();
-    if (!cleanText || cleanText === msg.message_text) return;
+    const nextText = nextRaw.trim();
+    if (!nextText || nextText === msg.message_text) return;
 
-    msg.message_text = cleanText;
+    msg.message_text = nextText;
     msg.edited_at = new Date().toISOString();
-    renderMessages();
+    drawMessagesFeed();
 
     const { error } = await supabaseClient
         .from('genz_messages')
         .update({
-            message_text: cleanText,
+            message_text: nextText,
             edited_at: msg.edited_at
         })
         .eq('id', msg.id)
@@ -1846,18 +1836,18 @@ async function editMessage(msg) {
 
     if (error) {
         alert('Failed to edit message: ' + error.message);
-        await fetchConversation();
+        await fetchMessages();
         return;
     }
 
-    await fetchConversation();
+    await fetchMessages();
 }
 
-function subscribeRealtime() {
+function connectRealtimeChannel() {
     if (realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
 
     realtimeChannel = supabaseClient
-        .channel('genz-chat-live-updates')
+        .channel('genz-chat-live-stream')
         .on(
             'postgres_changes',
             { event: 'INSERT', schema: 'public', table: 'genz_messages' },
@@ -1866,29 +1856,29 @@ function subscribeRealtime() {
                 if (!row) return;
 
                 if (row.is_call_signal && row.receiver_phone === currentUserPhone) {
-                    await handleIncomingCallSignal(row);
+                    await processCallSignal(row);
                     return;
                 }
 
                 if (row.receiver_phone === currentUserPhone) {
-                    if (!playedNotificationIds.has(row.id)) {
-                        playedNotificationIds.add(row.id);
-                        await handleIncomingMessageAlert(row.sender_phone, row.message_text || 'New message');
+                    if (!seenMessageIds.has(row.id)) {
+                        seenMessageIds.add(row.id);
+                        await triggerIncomingAlert(row.sender_phone, row.message_text || 'New message');
                     }
                     if (activeContactPhone === row.sender_phone) {
-                        const alreadyExists = activeMessages.some((m) => String(m.id) === String(row.id));
-                        if (!alreadyExists) {
-                            activeMessages = [...activeMessages, row];
-                            saveCachedMessages(currentUserPhone, activeContactPhone, activeMessages);
-                            renderMessages();
+                        const exists = messages.some((m) => String(m.id) === String(row.id));
+                        if (!exists) {
+                            messages = [...messages, row];
+                            saveCachedMessages(currentUserPhone, activeContactPhone, messages);
+                            drawMessagesFeed();
                         }
                     }
                 }
 
                 if (activeContactPhone) {
-                    await fetchConversation();
+                    await fetchMessages();
                 }
-                await loadSavedContacts();
+                await fetchContacts();
             }
         )
         .on(
@@ -1896,9 +1886,9 @@ function subscribeRealtime() {
             { event: 'UPDATE', schema: 'public', table: 'genz_messages' },
             async () => {
                 if (activeContactPhone) {
-                    await fetchConversation();
+                    await fetchMessages();
                 }
-                await loadSavedContacts();
+                await fetchContacts();
             }
         )
         .on(
@@ -1906,61 +1896,61 @@ function subscribeRealtime() {
             { event: 'DELETE', schema: 'public', table: 'genz_messages' },
             async () => {
                 if (activeContactPhone) {
-                    await fetchConversation();
+                    await fetchMessages();
                 }
-                await loadSavedContacts();
+                await fetchContacts();
             }
         )
         .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'genz_accounts' },
             async () => {
-                await refreshContactsMeta();
+                await refreshContactsAndReceipts();
             }
         )
         .subscribe();
 }
 
-function startExpiryWatcher() {
-    if (cleanupInterval) clearInterval(cleanupInterval);
+function beginExpiryLoop() {
+    if (expiryTimer) clearInterval(expiryTimer);
 
-    cleanupInterval = setInterval(async () => {
-        if (!activeMessages.length) return;
-        const now = Date.now();
-        const expiredIds = activeMessages
-            .filter((msg) => msg.expires_at && new Date(msg.expires_at).getTime() <= now)
-            .map((msg) => msg.id);
+    expiryTimer = setInterval(async () => {
+        if (!messages.length) return;
+        const nowMs = Date.now();
+        const expiredIds = messages
+            .filter((m) => m.expires_at && new Date(m.expires_at).getTime() <= nowMs)
+            .map((m) => m.id);
 
         if (expiredIds.length > 0) {
             await supabaseClient.from('genz_messages').delete().in('id', expiredIds);
             await Promise.all([
-                fetchConversation(),
-                loadSavedContacts()
+                fetchMessages(),
+                fetchContacts()
             ]);
         } else {
-            const hasExpiring = activeMessages.some((m) => Boolean(m.expires_at));
-            if (hasExpiring) {
-                updateMessageTimersOnly();
+            const hasTimer = messages.some((m) => Boolean(m.expires_at));
+            if (hasTimer) {
+                syncTimerLabelsOnly();
             }
         }
     }, 1000);
 }
 
-function updateMessageTimersOnly() {
-    const now = Date.now();
-    const timerEls = messagesFeed.querySelectorAll('[data-expires-at]');
-    timerEls.forEach((el) => {
+function syncTimerLabelsOnly() {
+    const nowMs = Date.now();
+    const els = messagesFeed.querySelectorAll('[data-expires-at]');
+    els.forEach((el) => {
         const expIso = el.getAttribute('data-expires-at');
-        const editedSuffix = el.getAttribute('data-edited') || '';
+        const edited = el.getAttribute('data-edited') || '';
         if (!expIso) return;
-        const remainingSec = Math.max(0, Math.ceil((new Date(expIso).getTime() - now) / 1000));
-        const mins = Math.floor(remainingSec / 60);
-        const secs = remainingSec % 60;
-        el.textContent = `Deletes in ${mins}:${String(secs).padStart(2, '0')}${editedSuffix}`;
+        const leftSec = Math.max(0, Math.ceil((new Date(expIso).getTime() - nowMs) / 1000));
+        const m = Math.floor(leftSec / 60);
+        const s = leftSec % 60;
+        el.textContent = `Deletes in ${m}:${String(s).padStart(2, '0')}${edited}`;
     });
 }
 
-function getReceiptHtml(msg) {
+function buildReceiptMarkup(msg) {
     if (msg.read_at || msg.opened_at) {
         return '<span class="receipt-ticks read" title="Read">✓✓</span>';
     }
@@ -1973,32 +1963,32 @@ function getReceiptHtml(msg) {
     return '<span class="receipt-ticks sent" title="Sent">✓</span>';
 }
 
-function updateReceiptsOnly() {
-    if (!activeContactPhone || !activeMessages.length) return;
-    const bubbles = messagesFeed.querySelectorAll('.msg-bubble.msg-out');
+function syncMessageReceipts() {
+    if (!activeContactPhone || !messages.length) return;
+    const outBubbles = messagesFeed.querySelectorAll('.msg-bubble.msg-out');
     let idx = 0;
-    activeMessages.forEach((msg) => {
+    messages.forEach((msg) => {
         if (msg.sender_phone !== currentUserPhone) return;
-        const bubble = bubbles[idx++];
+        const bubble = outBubbles[idx++];
         if (!bubble) return;
         const footer = bubble.querySelector('.msg-footer');
         if (!footer) return;
-        const existingTicks = footer.querySelector('.receipt-ticks');
-        if (existingTicks) existingTicks.remove();
-        footer.insertAdjacentHTML('beforeend', getReceiptHtml(msg));
+        const oldTicks = footer.querySelector('.receipt-ticks');
+        if (oldTicks) oldTicks.remove();
+        footer.insertAdjacentHTML('beforeend', buildReceiptMarkup(msg));
     });
 }
 
-function renderMessages() {
-    const currentlyPlayingId = activeVnMsgId;
+function drawMessagesFeed() {
+    const playingId = activeVnId;
     const wasPlaying = Boolean(activeVnSource);
-    const savedOffset = currentlyPlayingId && activeVnBuffer
-        ? Math.min(activeVnBuffer.duration, activeVnOffsetSec + ((audioCtx?.currentTime || activeVnStartTime) - activeVnStartTime))
+    const resumeOffset = playingId && activeVnBuffer
+        ? Math.min(activeVnBuffer.duration, activeVnOffset + ((audioCtx?.currentTime || activeVnStartedAt) - activeVnStartedAt))
         : 0;
 
-    if (activeVnUiTimer) {
-        clearInterval(activeVnUiTimer);
-        activeVnUiTimer = null;
+    if (activeVnTicker) {
+        clearInterval(activeVnTicker);
+        activeVnTicker = null;
     }
     if (activeVnSource) {
         try {
@@ -2008,7 +1998,7 @@ function renderMessages() {
         } catch (_) {}
         activeVnSource = null;
     }
-    activeVnMsgId = null;
+    activeVnId = null;
     activeVnBuffer = null;
 
     messagesFeed.innerHTML = '';
@@ -2018,28 +2008,28 @@ function renderMessages() {
         return;
     }
 
-    if (activeMessages.length === 0) {
+    if (messages.length === 0) {
         messagesFeed.innerHTML = '<div class="empty-state">No messages yet. Start the conversation.</div>';
         return;
     }
 
-    const now = Date.now();
+    const nowMs = Date.now();
 
-    activeMessages.forEach((msg) => {
+    messages.forEach((msg) => {
         const isMine = msg.sender_phone === currentUserPhone;
         const bubble = document.createElement('div');
         bubble.className = `msg-bubble ${isMine ? 'msg-out' : 'msg-in'}`;
 
-        let timerLabel = 'Not opened yet';
+        let timerText = 'Not opened yet';
         if (msg.expires_at) {
-            const remainingSec = Math.max(0, Math.ceil((new Date(msg.expires_at).getTime() - now) / 1000));
-            const mins = Math.floor(remainingSec / 60);
-            const secs = remainingSec % 60;
-            timerLabel = `Deletes in ${mins}:${String(secs).padStart(2, '0')}`;
+            const leftSec = Math.max(0, Math.ceil((new Date(msg.expires_at).getTime() - nowMs) / 1000));
+            const m = Math.floor(leftSec / 60);
+            const s = leftSec % 60;
+            timerText = `Deletes in ${m}:${String(s).padStart(2, '0')}`;
         }
 
-        const editedLabel = msg.edited_at ? ' • edited' : '';
-        const receiptHtml = isMine ? getReceiptHtml(msg) : '';
+        const editedSuffix = msg.edited_at ? ' • edited' : '';
+        const receiptHtml = isMine ? buildReceiptMarkup(msg) : '';
 
         const topRow = document.createElement('div');
         topRow.className = 'msg-top-row';
@@ -2048,10 +2038,10 @@ function renderMessages() {
         contentCol.className = 'msg-text';
 
         if (msg.audio_data) {
-            const msgKey = String(msg.id);
+            const key = String(msg.id);
             const voiceBox = document.createElement('div');
             voiceBox.className = 'vn-player-row';
-            voiceBox.setAttribute('data-vn-id', msgKey);
+            voiceBox.setAttribute('data-vn-id', key);
 
             const playBtn = document.createElement('button');
             playBtn.type = 'button';
@@ -2068,29 +2058,29 @@ function renderMessages() {
             timeLabel.className = 'vn-time';
             timeLabel.textContent = '0:00 / 0:00';
 
-            const cachedBuf = decodedAudioCache.get(msgKey);
+            const cachedBuf = decodedBufferCache.get(key);
             if (cachedBuf) {
                 playBtn.disabled = false;
                 playBtn.textContent = 'Play';
-                timeLabel.textContent = `0:00 / ${formatClockSec(cachedBuf.duration)}`;
-                if (wasPlaying && currentlyPlayingId === msgKey) {
+                timeLabel.textContent = `0:00 / ${formatSec(cachedBuf.duration)}`;
+                if (wasPlaying && playingId === key) {
                     setTimeout(() => {
                         if (playBtn.isConnected) {
-                            startBufferPlaybackFrom(msgKey, cachedBuf, savedOffset);
+                            playDecodedVoice(key, cachedBuf, resumeOffset);
                         }
                     }, 0);
                 }
             } else {
                 playBtn.disabled = true;
                 playBtn.textContent = 'Downloading...';
-                decodeVoiceDataUrl(msgKey, msg.audio_data).then((buf) => {
+                decodeVoiceBuffer(key, msg.audio_data).then((buf) => {
                     if (!playBtn.isConnected) return;
                     if (buf) {
                         playBtn.disabled = false;
                         playBtn.textContent = 'Play';
-                        timeLabel.textContent = `0:00 / ${formatClockSec(buf.duration)}`;
-                        if (wasPlaying && currentlyPlayingId === msgKey) {
-                            startBufferPlaybackFrom(msgKey, buf, savedOffset);
+                        timeLabel.textContent = `0:00 / ${formatSec(buf.duration)}`;
+                        if (wasPlaying && playingId === key) {
+                            playDecodedVoice(key, buf, resumeOffset);
                         }
                     } else {
                         playBtn.disabled = false;
@@ -2101,29 +2091,29 @@ function renderMessages() {
 
             playBtn.addEventListener('click', async (e) => {
                 e.stopPropagation();
-                if (activeVnMsgId === msgKey && activeVnSource) {
-                    stopCurrentVoicePlayback(true);
+                if (activeVnId === key && activeVnSource) {
+                    haltVoicePlayback(true);
                     return;
                 }
-                const buf = decodedAudioCache.get(msgKey) || await decodeVoiceDataUrl(msgKey, msg.audio_data);
+                const buf = decodedBufferCache.get(key) || await decodeVoiceBuffer(key, msg.audio_data);
                 if (!buf) {
                     playBtn.disabled = false;
                     playBtn.textContent = 'Play';
                     return;
                 }
-                const currentSliderPos = Number(seekInput.value || 0) / 1000;
-                startBufferPlaybackFrom(msgKey, buf, currentSliderPos * (buf.duration || 0));
+                const frac = Number(seekInput.value || 0) / 1000;
+                playDecodedVoice(key, buf, frac * (buf.duration || 0));
             });
 
             seekInput.addEventListener('change', async (e) => {
                 e.stopPropagation();
-                const buf = decodedAudioCache.get(msgKey) || await decodeVoiceDataUrl(msgKey, msg.audio_data);
+                const buf = decodedBufferCache.get(key) || await decodeVoiceBuffer(key, msg.audio_data);
                 if (!buf) return;
-                const ratio = Number(seekInput.value || 0) / 1000;
-                const targetSec = ratio * (buf.duration || 0);
-                timeLabel.textContent = `${formatClockSec(targetSec)} / ${formatClockSec(buf.duration)}`;
-                if (activeVnMsgId === msgKey && activeVnSource) {
-                    startBufferPlaybackFrom(msgKey, buf, targetSec);
+                const frac = Number(seekInput.value || 0) / 1000;
+                const targetSec = frac * (buf.duration || 0);
+                timeLabel.textContent = `${formatSec(targetSec)} / ${formatSec(buf.duration)}`;
+                if (activeVnId === key && activeVnSource) {
+                    playDecodedVoice(key, buf, targetSec);
                 }
             });
 
@@ -2158,7 +2148,7 @@ function renderMessages() {
             editBtn.title = 'Edit message';
             editBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                editMessage(msg);
+                editSentMessage(msg);
             });
             topRow.appendChild(editBtn);
         }
@@ -2167,10 +2157,10 @@ function renderMessages() {
         footerDiv.className = 'msg-footer';
 
         const timerSpan = document.createElement('span');
-        timerSpan.textContent = `${timerLabel}${editedLabel}`;
+        timerSpan.textContent = `${timerText}${editedSuffix}`;
         if (msg.expires_at) {
             timerSpan.setAttribute('data-expires-at', msg.expires_at);
-            if (editedLabel) timerSpan.setAttribute('data-edited', editedLabel);
+            if (editedSuffix) timerSpan.setAttribute('data-edited', editedSuffix);
         }
 
         footerDiv.appendChild(timerSpan);
@@ -2194,7 +2184,7 @@ function escapeHtml(str) {
         .replace(/"/g, '&quot;');
 }
 
-const savedSessionPhone = localStorage.getItem(SESSION_STORAGE_KEY);
-if (savedSessionPhone) {
-    enterChatApp(savedSessionPhone);
+const savedSession = localStorage.getItem(SESSION_STORAGE_KEY);
+if (savedSession) {
+    startSession(savedSession);
 }
