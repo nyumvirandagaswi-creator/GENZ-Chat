@@ -3,7 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#00a884">
     <title>GENZ Chat</title>
+    <link rel="manifest" href="manifest.json">
     <link rel="stylesheet" href="style.css">
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </head>
@@ -12,6 +14,7 @@
     <!-- 1. AUTH SCREEN -->
     <div id="authScreen" class="auth-card">
         <div class="top-utility-row">
+            <button type="button" id="installAppAuthBtn" class="ghost-btn install-btn" style="display: none;">Install App</button>
             <button type="button" id="themeToggleAuthBtn" class="ghost-btn">Light Mode</button>
         </div>
 
@@ -52,6 +55,7 @@
                 </div>
 
                 <div class="sidebar-actions">
+                    <button id="installAppBtn" class="ghost-btn install-btn" type="button" style="display: none;">Install</button>
                     <button id="themeToggleBtn" class="ghost-btn" type="button">Light</button>
                     <button id="logoutBtn" class="ghost-btn" type="button">Log Out</button>
                 </div>
