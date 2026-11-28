@@ -30,7 +30,7 @@ let ringInterval = null;
 let audioCtx = null;
 let deferredInstallPrompt = null;
 
-// Voice recording state (16kHz mono WAV + clean custom Play/Stop player)
+// Voice recording & WhatsApp-style decoded buffer playback state
 let voiceAudioCtx = null;
 let voiceScriptNode = null;
 let voiceSourceNode = null;
@@ -40,8 +40,14 @@ let voiceSampleRate = 16000;
 let voiceTimerInterval = null;
 let voiceSeconds = 0;
 let isRecordingVoice = false;
-let currentPlayingAudio = null;
-let currentPlayingBtn = null;
+
+const decodedAudioCache = new Map();
+let activeVnSource = null;
+let activeVnMsgId = null;
+let activeVnBuffer = null;
+let activeVnStartTime = 0;
+let activeVnOffsetSec = 0;
+let activeVnUiTimer = null;
 
 // WebRTC Calling state
 let peerConnection = null;
@@ -1175,7 +1181,7 @@ attachmentFileInput.addEventListener('change', async (e) => {
     }
 });
 
-// Downsample & encode clean 16kHz mono WAV so voice notes stay light and play reliably
+// Downsample & encode clean 16kHz mono WAV
 function downsampleAndEncodeWav(sampleChunks, inputRate, targetRate = 16000) {
     let totalLength = 0;
     for (const chunk of sampleChunks) totalLength += chunk.length;
@@ -1241,18 +1247,120 @@ function downsampleAndEncodeWav(sampleChunks, inputRate, targetRate = 16000) {
     return 'data:audio/wav;base64,' + btoa(binary);
 }
 
-function stopCurrentVoicePlayback() {
-    if (currentPlayingAudio) {
+function formatClockSec(sec) {
+    const clean = Math.max(0, Math.floor(Number(sec) || 0));
+    const mins = Math.floor(clean / 60);
+    const secs = clean % 60;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function resetVnUiForId(msgId, totalSec = 0) {
+    const container = messagesFeed.querySelector(`[data-vn-id="${msgId}"]`);
+    if (!container) return;
+    const btn = container.querySelector('.vn-play-btn');
+    const seek = container.querySelector('.vn-seek');
+    const timeEl = container.querySelector('.vn-time');
+    if (btn) btn.textContent = 'Play';
+    if (seek) seek.value = '0';
+    if (timeEl) timeEl.textContent = `0:00 / ${formatClockSec(totalSec)}`;
+}
+
+function stopCurrentVoicePlayback(resetSeek = true) {
+    if (activeVnUiTimer) {
+        clearInterval(activeVnUiTimer);
+        activeVnUiTimer = null;
+    }
+    const prevId = activeVnMsgId;
+    const prevDur = activeVnBuffer ? activeVnBuffer.duration : 0;
+
+    if (activeVnSource) {
         try {
-            currentPlayingAudio.pause();
-            currentPlayingAudio.currentTime = 0;
+            activeVnSource.onended = null;
+            activeVnSource.stop();
+            activeVnSource.disconnect();
         } catch (_) {}
-        currentPlayingAudio = null;
+        activeVnSource = null;
     }
-    if (currentPlayingBtn) {
-        currentPlayingBtn.textContent = 'Play';
-        currentPlayingBtn = null;
+
+    activeVnMsgId = null;
+    activeVnBuffer = null;
+    activeVnStartTime = 0;
+    activeVnOffsetSec = 0;
+
+    if (prevId && resetSeek) {
+        resetVnUiForId(prevId, prevDur);
     }
+}
+
+async function decodeVoiceDataUrl(msgId, dataUrl) {
+    if (decodedAudioCache.has(msgId)) {
+        return decodedAudioCache.get(msgId);
+    }
+    const ctx = ensureAudioContextUnlocked();
+    if (!ctx || !dataUrl) return null;
+
+    const base64Part = dataUrl.split(',')[1];
+    if (!base64Part) return null;
+
+    const binaryStr = atob(base64Part);
+    const len = binaryStr.length;
+    const arrayBuffer = new ArrayBuffer(len);
+    const view = new Uint8Array(arrayBuffer);
+    for (let i = 0; i < len; i++) {
+        view[i] = binaryStr.charCodeAt(i);
+    }
+
+    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+    decodedAudioCache.set(msgId, audioBuffer);
+    return audioBuffer;
+}
+
+function startBufferPlaybackFrom(msgId, audioBuffer, offsetSec) {
+    const ctx = ensureAudioContextUnlocked();
+    if (!ctx || !audioBuffer) return;
+
+    const clampedOffset = Math.max(0, Math.min(offsetSec || 0, Math.max(0, audioBuffer.duration - 0.05)));
+    stopCurrentVoicePlayback(false);
+
+    const source = ctx.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(ctx.destination);
+
+    activeVnSource = source;
+    activeVnMsgId = msgId;
+    activeVnBuffer = audioBuffer;
+    activeVnOffsetSec = clampedOffset;
+    activeVnStartTime = ctx.currentTime;
+
+    const container = messagesFeed.querySelector(`[data-vn-id="${msgId}"]`);
+    const btn = container?.querySelector('.vn-play-btn');
+    const seek = container?.querySelector('.vn-seek');
+    const timeEl = container?.querySelector('.vn-time');
+    if (btn) btn.textContent = 'Stop';
+
+    source.onended = () => {
+        if (activeVnSource === source) {
+            stopCurrentVoicePlayback(true);
+        }
+    };
+
+    source.start(0, clampedOffset);
+
+    activeVnUiTimer = setInterval(() => {
+        if (!activeVnBuffer || activeVnMsgId !== msgId) return;
+        const elapsed = activeVnOffsetSec + (ctx.currentTime - activeVnStartTime);
+        const dur = activeVnBuffer.duration || 0;
+        if (elapsed >= dur) {
+            stopCurrentVoicePlayback(true);
+            return;
+        }
+        if (seek && dur > 0) {
+            seek.value = String(Math.min(1000, Math.round((elapsed / dur) * 1000)));
+        }
+        if (timeEl) {
+            timeEl.textContent = `${formatClockSec(elapsed)} / ${formatClockSec(dur)}`;
+        }
+    }, 80);
 }
 
 voiceRecordBtn.addEventListener('click', async () => {
@@ -1260,7 +1368,7 @@ voiceRecordBtn.addEventListener('click', async () => {
 
     if (!isRecordingVoice) {
         try {
-            stopCurrentVoicePlayback();
+            stopCurrentVoicePlayback(true);
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
             if (!AudioCtx || !navigator.mediaDevices?.getUserMedia) {
                 alert('Voice recording is not supported on this browser.');
@@ -1751,7 +1859,7 @@ function getReceiptHtml(msg) {
 }
 
 function renderMessages() {
-    stopCurrentVoicePlayback();
+    stopCurrentVoicePlayback(true);
     messagesFeed.innerHTML = '';
 
     if (!activeContactPhone) {
@@ -1789,51 +1897,70 @@ function renderMessages() {
         contentCol.className = 'msg-text';
 
         if (msg.audio_data) {
+            const msgKey = String(msg.id);
             const voiceBox = document.createElement('div');
-            voiceBox.style.display = 'flex';
-            voiceBox.style.alignItems = 'center';
-            voiceBox.style.gap = '8px';
+            voiceBox.className = 'vn-player-row';
+            voiceBox.setAttribute('data-vn-id', msgKey);
 
             const playBtn = document.createElement('button');
             playBtn.type = 'button';
-            playBtn.className = 'edit-msg-btn';
+            playBtn.className = 'edit-msg-btn vn-play-btn';
             playBtn.textContent = 'Play';
 
-            const audioEl = document.createElement('audio');
-            audioEl.src = msg.audio_data;
-            audioEl.preload = 'auto';
-            audioEl.muted = false;
-            audioEl.volume = 1.0;
+            const seekInput = document.createElement('input');
+            seekInput.type = 'range';
+            seekInput.min = '0';
+            seekInput.max = '1000';
+            seekInput.value = '0';
+            seekInput.className = 'vn-seek';
+
+            const timeLabel = document.createElement('span');
+            timeLabel.className = 'vn-time';
+            timeLabel.textContent = '0:00 / 0:00';
+
+            decodeVoiceDataUrl(msgKey, msg.audio_data).then((buf) => {
+                if (buf && timeLabel.isConnected) {
+                    timeLabel.textContent = `0:00 / ${formatClockSec(buf.duration)}`;
+                }
+            }).catch(() => {});
 
             playBtn.addEventListener('click', async (e) => {
                 e.stopPropagation();
-                ensureAudioContextUnlocked();
-                if (currentPlayingAudio === audioEl && !audioEl.paused) {
-                    stopCurrentVoicePlayback();
+                if (activeVnMsgId === msgKey && activeVnSource) {
+                    stopCurrentVoicePlayback(true);
                     return;
                 }
-                stopCurrentVoicePlayback();
-                currentPlayingAudio = audioEl;
-                currentPlayingBtn = playBtn;
-                playBtn.textContent = 'Stop';
+                playBtn.textContent = 'Loading...';
                 try {
-                    await audioEl.play();
+                    const buf = await decodeVoiceDataUrl(msgKey, msg.audio_data);
+                    if (!buf) {
+                        playBtn.textContent = 'Play';
+                        return;
+                    }
+                    const currentSliderPos = Number(seekInput.value || 0) / 1000;
+                    startBufferPlaybackFrom(msgKey, buf, currentSliderPos * (buf.duration || 0));
                 } catch (_) {
-                    stopCurrentVoicePlayback();
+                    playBtn.textContent = 'Play';
                 }
             });
 
-            audioEl.addEventListener('ended', () => {
-                if (currentPlayingAudio === audioEl) {
-                    stopCurrentVoicePlayback();
-                }
+            seekInput.addEventListener('change', async (e) => {
+                e.stopPropagation();
+                try {
+                    const buf = await decodeVoiceDataUrl(msgKey, msg.audio_data);
+                    if (!buf) return;
+                    const ratio = Number(seekInput.value || 0) / 1000;
+                    const targetSec = ratio * (buf.duration || 0);
+                    timeLabel.textContent = `${formatClockSec(targetSec)} / ${formatClockSec(buf.duration)}`;
+                    if (activeVnMsgId === msgKey && activeVnSource) {
+                        startBufferPlaybackFrom(msgKey, buf, targetSec);
+                    }
+                } catch (_) {}
             });
-
-            const vnLabel = document.createElement('span');
-            vnLabel.textContent = 'Voice note';
 
             voiceBox.appendChild(playBtn);
-            voiceBox.appendChild(vnLabel);
+            voiceBox.appendChild(seekInput);
+            voiceBox.appendChild(timeLabel);
             contentCol.appendChild(voiceBox);
         } else if (msg.file_data && msg.file_type && msg.file_type.startsWith('image/')) {
             const imgEl = document.createElement('img');
