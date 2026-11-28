@@ -4,6 +4,10 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#00a884">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="GENZ Chat">
     <title>GENZ Chat</title>
     <link rel="manifest" href="manifest.json">
     <link rel="stylesheet" href="style.css">
@@ -21,7 +25,7 @@
         <div class="brand-header">
             <div class="brand-badge">G</div>
             <h1>GENZ Chat</h1>
-            <p>Use your Phone Number and Password only (no OTP code). Opened messages auto-delete after 10 minutes.</p>
+            <p>Use your Phone Number and Password only (no OTP code). Opened messages &amp; voice/files auto-delete after 10 minutes.</p>
         </div>
 
         <div class="auth-tabs">
@@ -77,14 +81,26 @@
 
         <main id="chatPanel" class="chat-panel">
             <div class="chat-header">
-                <button id="backToContactsBtn" class="ghost-btn back-btn" type="button" style="display: none;">← Contacts</button>
-                <div class="chat-peer-info">
-                    <img id="activeChatAvatarImg" class="peer-avatar-img" style="display: none;" alt="Contact avatar">
-                    <span id="activeChatAvatarFallback" class="peer-avatar-fallback">?</span>
-                    <div>
-                        <h2 id="activeChatTitle">Select a contact or add a phone number</h2>
-                        <small id="activeChatSubtitle">Contacts are saved permanently • Opened messages expire after 10 minutes</small>
+                <div class="chat-header-left">
+                    <button id="backToContactsBtn" class="ghost-btn back-btn" type="button" style="display: none;">← Contacts</button>
+                    <div class="chat-peer-info">
+                        <img id="activeChatAvatarImg" class="peer-avatar-img" style="display: none;" alt="Contact avatar">
+                        <span id="activeChatAvatarFallback" class="peer-avatar-fallback">?</span>
+                        <div>
+                            <h2 id="activeChatTitle">Select a contact or add a phone number</h2>
+                            <small id="activeChatSubtitle">Contacts are saved permanently • Opened messages expire after 10 minutes</small>
+                        </div>
                     </div>
+                </div>
+
+                <button id="callContactBtn" class="call-btn" type="button" disabled title="Call contact">Call</button>
+            </div>
+
+            <div id="callBanner" class="call-banner" style="display: none;">
+                <span id="callStatusText">Calling...</span>
+                <div class="call-banner-actions">
+                    <button id="acceptCallBtn" class="accept-call-btn" type="button" style="display: none;">Answer</button>
+                    <button id="hangupCallBtn" class="hangup-call-btn" type="button">End Call</button>
                 </div>
             </div>
 
@@ -93,6 +109,9 @@
             </div>
 
             <form id="messageForm" class="message-composer">
+                <input type="file" id="attachmentFileInput" accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip" style="display: none;">
+                <button type="button" id="attachBtn" class="icon-action-btn" disabled title="Send photo or document">+</button>
+                <button type="button" id="voiceRecordBtn" class="icon-action-btn" disabled title="Record voice note">Mic</button>
                 <input type="text" id="messageInput" placeholder="Type a message..." autocomplete="off" disabled required>
                 <button type="submit" id="sendMessageBtn" disabled>Send</button>
             </form>
