@@ -30,11 +30,17 @@ let ringInterval = null;
 let audioCtx = null;
 let deferredInstallPrompt = null;
 
-// Voice & Call state
-let mediaRecorder = null;
-let audioChunks = [];
-let selectedAudioMimeType = '';
+// Voice & Call state (WAV recording for guaranteed playback + WebRTC calling)
+let voiceAudioCtx = null;
+let voiceScriptNode = null;
+let voiceSourceNode = null;
+let voiceStream = null;
+let voiceSamples = [];
+let voiceSampleRate = 24000;
+let voiceTimerInterval = null;
+let voiceSeconds = 0;
 let isRecordingVoice = false;
+
 let peerConnection = null;
 let localStream = null;
 let remoteAudioEl = null;
@@ -45,12 +51,9 @@ let activeCallPeerPhone = '';
 const RTC_CONFIG = {
     iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun.services.mozilla.com' },
-        { urls: 'stun:global.stun.twilio.com:3478' }
+        { urls: 'stun:stun1.l.google.com:19302' }
     ],
-    iceCandidatePoolSize: 10
+    iceCandidatePoolSize: 8
 };
 
 // Elements
@@ -241,7 +244,6 @@ function stopRinging() {
         ringInterval = null;
     }
 }
-
 function updatePageTitleBadge(unreadTotal) {
     totalUnreadCount = unreadTotal;
     document.title = unreadTotal > 0 ? `(${unreadTotal}) GENZ Chat` : 'GENZ Chat';
@@ -439,6 +441,7 @@ function compressAttachmentImage(file) {
         reader.readAsDataURL(file);
     });
 }
+
 function isMobileView() {
     return window.innerWidth <= 768;
 }
@@ -491,7 +494,6 @@ window.addEventListener('resize', () => {
     }
 });
 
-// Online status: true when tab is open AND online; false when offline or closed
 async function setOnlineStatus(isOnline) {
     if (!currentUserPhone) return;
     const effectiveOnline = Boolean(isOnline) && navigator.onLine;
@@ -665,7 +667,6 @@ avatarFileInput.addEventListener('change', async (e) => {
         avatarFileInput.value = '';
     }
 });
-
 function restoreCachedContacts(phone) {
     try {
         const keys = getCacheKeys(phone);
@@ -1069,7 +1070,6 @@ async function fetchConversation() {
     renderMessages();
 }
 
-// Optimistic UI for text messages
 messageForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
@@ -1114,7 +1114,6 @@ messageForm.addEventListener('submit', async (e) => {
     ]);
 });
 
-// Direct attachment picker on tap (photos and documents)
 attachBtn.addEventListener('click', () => {
     if (!activeContactPhone) return;
     attachmentFileInput.click();
@@ -1173,119 +1172,188 @@ attachmentFileInput.addEventListener('change', async (e) => {
     }
 });
 
-function pickSupportedAudioMimeType() {
-    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
-        return '';
+// Encode raw PCM samples into a clean WAV Data URL so audio always plays with duration
+function encodeWavDataUrl(sampleChunks, sampleRate) {
+    let totalLength = 0;
+    for (const chunk of sampleChunks) totalLength += chunk.length;
+    if (totalLength === 0) return '';
+
+    const merged = new Float32Array(totalLength);
+    let offset = 0;
+    for (const chunk of sampleChunks) {
+        merged.set(chunk, offset);
+        offset += chunk.length;
     }
-    const candidates = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4',
-        'audio/ogg;codecs=opus',
-        'audio/ogg'
-    ];
-    for (const mime of candidates) {
-        if (MediaRecorder.isTypeSupported(mime)) return mime;
+
+    const buffer = new ArrayBuffer(44 + merged.length * 2);
+    const view = new DataView(buffer);
+
+    function writeString(pos, str) {
+        for (let i = 0; i < str.length; i++) {
+            view.setUint8(pos + i, str.charCodeAt(i));
+        }
     }
-    return '';
+
+    writeString(0, 'RIFF');
+    view.setUint32(4, 36 + merged.length * 2, true);
+    writeString(8, 'WAVE');
+    writeString(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeString(36, 'data');
+    view.setUint32(40, merged.length * 2, true);
+
+    let pcmOffset = 44;
+    for (let i = 0; i < merged.length; i++) {
+        const clamped = Math.max(-1, Math.min(1, merged[i]));
+        const intSample = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+        view.setInt16(pcmOffset, intSample, true);
+        pcmOffset += 2;
+    }
+
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const step = 8192;
+    for (let i = 0; i < bytes.length; i += step) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+
+    return 'data:audio/wav;base64,' + btoa(binary);
 }
 
-// Voice notes (clear recording & reliable playback, auto-expire 10 minutes after opened)
 voiceRecordBtn.addEventListener('click', async () => {
     if (!activeContactPhone) return;
 
     if (!isRecordingVoice) {
         try {
-            ensureAudioContextUnlocked();
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx || !navigator.mediaDevices?.getUserMedia) {
+                alert('Voice recording is not supported on this browser.');
+                return;
+            }
+
             const stream = await navigator.mediaDevices.getUserMedia({
                 audio: {
                     echoCancellation: true,
                     noiseSuppression: true,
                     autoGainControl: true,
                     channelCount: 1
-                }
+                },
+                video: false
             });
 
-            audioChunks = [];
-            selectedAudioMimeType = pickSupportedAudioMimeType();
-            mediaRecorder = selectedAudioMimeType
-                ? new MediaRecorder(stream, { mimeType: selectedAudioMimeType })
-                : new MediaRecorder(stream);
+            const recCtx = new AudioCtx({ sampleRate: 24000 });
+            if (recCtx.state === 'suspended') {
+                await recCtx.resume().catch(() => {});
+            }
 
-            mediaRecorder.ondataavailable = (ev) => {
-                if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
+            const source = recCtx.createMediaStreamSource(stream);
+            const processor = recCtx.createScriptProcessor(4096, 1, 1);
+            const gainMute = recCtx.createGain();
+            gainMute.gain.value = 0;
+
+            voiceSamples = [];
+            voiceSampleRate = recCtx.sampleRate || 24000;
+            voiceSeconds = 0;
+
+            processor.onaudioprocess = (ev) => {
+                if (!isRecordingVoice) return;
+                const input = ev.inputBuffer.getChannelData(0);
+                voiceSamples.push(new Float32Array(input));
             };
 
-            mediaRecorder.onstop = async () => {
-                stream.getTracks().forEach((t) => t.stop());
-                const finalMime = mediaRecorder?.mimeType || selectedAudioMimeType || 'audio/webm';
-                const blob = new Blob(audioChunks, { type: finalMime });
-                audioChunks = [];
+            source.connect(processor);
+            processor.connect(gainMute);
+            gainMute.connect(recCtx.destination);
 
-                if (!blob.size || blob.size < 250) {
-                    alert('Voice note was too short or empty. Please hold/record a bit longer.');
-                    return;
-                }
-
-                const base64Audio = await new Promise((resolve, reject) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(String(reader.result || ''));
-                    reader.onerror = reject;
-                    reader.readAsDataURL(blob);
-                });
-
-                const nowIso = new Date().toISOString();
-                const { error } = await supabaseClient
-                    .from('genz_messages')
-                    .insert([{
-                        sender_phone: currentUserPhone,
-                        receiver_phone: activeContactPhone,
-                        message_text: 'Voice note',
-                        audio_data: base64Audio,
-                        delivered_at: nowIso
-                    }]);
-
-                if (error) {
-                    alert('Failed to send voice note: ' + error.message);
-                    return;
-                }
-
-                await Promise.all([
-                    fetchConversation(),
-                    loadSavedContacts()
-                ]);
-            };
-
-            mediaRecorder.start(250);
+            voiceStream = stream;
+            voiceAudioCtx = recCtx;
+            voiceSourceNode = source;
+            voiceScriptNode = processor;
             isRecordingVoice = true;
-            voiceRecordBtn.textContent = 'Stop';
+
+            voiceRecordBtn.textContent = 'Stop 0:00';
             voiceRecordBtn.classList.add('recording');
+
+            voiceTimerInterval = setInterval(() => {
+                voiceSeconds += 1;
+                const mins = Math.floor(voiceSeconds / 60);
+                const secs = voiceSeconds % 60;
+                voiceRecordBtn.textContent = `Stop ${mins}:${String(secs).padStart(2, '0')}`;
+            }, 1000);
         } catch (_) {
-            alert('Microphone permission is needed to send voice notes.');
+            alert('Microphone permission is needed to record voice notes.');
         }
     } else {
-        stopVoiceRecording(true);
+        await finalizeVoiceRecording(true);
     }
 });
 
-function stopVoiceRecording(shouldSend) {
-    if (mediaRecorder && isRecordingVoice) {
-        if (!shouldSend) {
-            mediaRecorder.onstop = null;
-            mediaRecorder.stream?.getTracks().forEach((t) => t.stop());
-        } else if (typeof mediaRecorder.requestData === 'function') {
-            try { mediaRecorder.requestData(); } catch (_) {}
-        }
-        try {
-            mediaRecorder.stop();
-        } catch (_) {}
+async function finalizeVoiceRecording(shouldSend) {
+    if (voiceTimerInterval) {
+        clearInterval(voiceTimerInterval);
+        voiceTimerInterval = null;
     }
+
+    const capturedSamples = [...voiceSamples];
+    const capturedRate = voiceSampleRate;
+    const targetPeer = activeContactPhone;
+
     isRecordingVoice = false;
+    voiceSamples = [];
+    voiceSeconds = 0;
     voiceRecordBtn.textContent = 'Mic';
     voiceRecordBtn.classList.remove('recording');
+
+    try { voiceScriptNode?.disconnect(); } catch (_) {}
+    try { voiceSourceNode?.disconnect(); } catch (_) {}
+    try { voiceStream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    try { await voiceAudioCtx?.close(); } catch (_) {}
+
+    voiceScriptNode = null;
+    voiceSourceNode = null;
+    voiceStream = null;
+    voiceAudioCtx = null;
+
+    if (!shouldSend || !targetPeer || capturedSamples.length === 0) return;
+
+    const wavDataUrl = encodeWavDataUrl(capturedSamples, capturedRate);
+    if (!wavDataUrl || wavDataUrl.length < 200) {
+        alert('Voice note was too short. Please speak for at least 1 second.');
+        return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const { error } = await supabaseClient
+        .from('genz_messages')
+        .insert([{
+            sender_phone: currentUserPhone,
+            receiver_phone: targetPeer,
+            message_text: 'Voice note',
+            audio_data: wavDataUrl,
+            delivered_at: nowIso
+        }]);
+
+    if (error) {
+        alert('Failed to send voice note: ' + error.message);
+        return;
+    }
+
+    await Promise.all([
+        fetchConversation(),
+        loadSavedContacts()
+    ]);
 }
 
-// WebRTC Calling: rings like WhatsApp, works across phones, zero call recording/storage
+function stopVoiceRecording(shouldSend) {
+    finalizeVoiceRecording(Boolean(shouldSend)).catch(() => {});
+}
+
 async function sendCallSignal(targetPhone, payloadObj) {
     const expiresAt = new Date(Date.now() + 60000).toISOString();
     await supabaseClient
@@ -1622,7 +1690,6 @@ function startExpiryWatcher() {
     }, 1000);
 }
 
-// Single tick (✓) when offline/no data; double ticks (✓✓) when online/opened
 function getReceiptHtml(msg) {
     if (msg.read_at || msg.opened_at) {
         return '<span class="receipt-ticks read" title="Read">✓✓</span>';
