@@ -30,17 +30,20 @@ let ringInterval = null;
 let audioCtx = null;
 let deferredInstallPrompt = null;
 
-// Voice & Call state (WAV recording for guaranteed playback + WebRTC calling)
+// Voice recording state (16kHz mono WAV + clean custom Play/Stop player)
 let voiceAudioCtx = null;
 let voiceScriptNode = null;
 let voiceSourceNode = null;
 let voiceStream = null;
 let voiceSamples = [];
-let voiceSampleRate = 24000;
+let voiceSampleRate = 16000;
 let voiceTimerInterval = null;
 let voiceSeconds = 0;
 let isRecordingVoice = false;
+let currentPlayingAudio = null;
+let currentPlayingBtn = null;
 
+// WebRTC Calling state
 let peerConnection = null;
 let localStream = null;
 let remoteAudioEl = null;
@@ -244,6 +247,7 @@ function stopRinging() {
         ringInterval = null;
     }
 }
+
 function updatePageTitleBadge(unreadTotal) {
     totalUnreadCount = unreadTotal;
     document.title = unreadTotal > 0 ? `(${unreadTotal}) GENZ Chat` : 'GENZ Chat';
@@ -546,7 +550,6 @@ window.addEventListener('beforeunload', () => {
     if (!currentUserPhone) return;
     setOnlineStatus(false);
 });
-
 tabLogin.addEventListener('click', () => {
     authMode = 'login';
     tabLogin.classList.add('active');
@@ -667,6 +670,7 @@ avatarFileInput.addEventListener('change', async (e) => {
         avatarFileInput.value = '';
     }
 });
+
 function restoreCachedContacts(phone) {
     try {
         const keys = getCacheKeys(phone);
@@ -1069,7 +1073,6 @@ async function fetchConversation() {
     saveCachedMessages(currentUserPhone, activeContactPhone, activeMessages);
     renderMessages();
 }
-
 messageForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
@@ -1172,8 +1175,8 @@ attachmentFileInput.addEventListener('change', async (e) => {
     }
 });
 
-// Encode raw PCM samples into a clean WAV Data URL so audio always plays with duration
-function encodeWavDataUrl(sampleChunks, sampleRate) {
+// Downsample & encode clean 16kHz mono WAV so voice notes stay light and play reliably
+function downsampleAndEncodeWav(sampleChunks, inputRate, targetRate = 16000) {
     let totalLength = 0;
     for (const chunk of sampleChunks) totalLength += chunk.length;
     if (totalLength === 0) return '';
@@ -1185,7 +1188,19 @@ function encodeWavDataUrl(sampleChunks, sampleRate) {
         offset += chunk.length;
     }
 
-    const buffer = new ArrayBuffer(44 + merged.length * 2);
+    let pcmData = merged;
+    const finalRate = Math.min(inputRate || targetRate, targetRate);
+    if (inputRate && inputRate > finalRate) {
+        const ratio = inputRate / finalRate;
+        const outLength = Math.floor(merged.length / ratio);
+        const downsampled = new Float32Array(outLength);
+        for (let i = 0; i < outLength; i++) {
+            downsampled[i] = merged[Math.floor(i * ratio)];
+        }
+        pcmData = downsampled;
+    }
+
+    const buffer = new ArrayBuffer(44 + pcmData.length * 2);
     const view = new DataView(buffer);
 
     function writeString(pos, str) {
@@ -1195,22 +1210,22 @@ function encodeWavDataUrl(sampleChunks, sampleRate) {
     }
 
     writeString(0, 'RIFF');
-    view.setUint32(4, 36 + merged.length * 2, true);
+    view.setUint32(4, 36 + pcmData.length * 2, true);
     writeString(8, 'WAVE');
     writeString(12, 'fmt ');
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
     view.setUint16(22, 1, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
+    view.setUint32(24, finalRate, true);
+    view.setUint32(28, finalRate * 2, true);
     view.setUint16(32, 2, true);
     view.setUint16(34, 16, true);
     writeString(36, 'data');
-    view.setUint32(40, merged.length * 2, true);
+    view.setUint32(40, pcmData.length * 2, true);
 
     let pcmOffset = 44;
-    for (let i = 0; i < merged.length; i++) {
-        const clamped = Math.max(-1, Math.min(1, merged[i]));
+    for (let i = 0; i < pcmData.length; i++) {
+        const clamped = Math.max(-1, Math.min(1, pcmData[i]));
         const intSample = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
         view.setInt16(pcmOffset, intSample, true);
         pcmOffset += 2;
@@ -1226,11 +1241,26 @@ function encodeWavDataUrl(sampleChunks, sampleRate) {
     return 'data:audio/wav;base64,' + btoa(binary);
 }
 
+function stopCurrentVoicePlayback() {
+    if (currentPlayingAudio) {
+        try {
+            currentPlayingAudio.pause();
+            currentPlayingAudio.currentTime = 0;
+        } catch (_) {}
+        currentPlayingAudio = null;
+    }
+    if (currentPlayingBtn) {
+        currentPlayingBtn.textContent = 'Play';
+        currentPlayingBtn = null;
+    }
+}
+
 voiceRecordBtn.addEventListener('click', async () => {
     if (!activeContactPhone) return;
 
     if (!isRecordingVoice) {
         try {
+            stopCurrentVoicePlayback();
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
             if (!AudioCtx || !navigator.mediaDevices?.getUserMedia) {
                 alert('Voice recording is not supported on this browser.');
@@ -1247,7 +1277,7 @@ voiceRecordBtn.addEventListener('click', async () => {
                 video: false
             });
 
-            const recCtx = new AudioCtx({ sampleRate: 24000 });
+            const recCtx = new AudioCtx();
             if (recCtx.state === 'suspended') {
                 await recCtx.resume().catch(() => {});
             }
@@ -1258,7 +1288,7 @@ voiceRecordBtn.addEventListener('click', async () => {
             gainMute.gain.value = 0;
 
             voiceSamples = [];
-            voiceSampleRate = recCtx.sampleRate || 24000;
+            voiceSampleRate = recCtx.sampleRate || 16000;
             voiceSeconds = 0;
 
             processor.onaudioprocess = (ev) => {
@@ -1322,7 +1352,7 @@ async function finalizeVoiceRecording(shouldSend) {
 
     if (!shouldSend || !targetPeer || capturedSamples.length === 0) return;
 
-    const wavDataUrl = encodeWavDataUrl(capturedSamples, capturedRate);
+    const wavDataUrl = downsampleAndEncodeWav(capturedSamples, capturedRate, 16000);
     if (!wavDataUrl || wavDataUrl.length < 200) {
         alert('Voice note was too short. Please speak for at least 1 second.');
         return;
@@ -1685,9 +1715,26 @@ function startExpiryWatcher() {
                 loadSavedContacts()
             ]);
         } else {
-            renderMessages();
+            const hasExpiring = activeMessages.some((m) => Boolean(m.expires_at));
+            if (hasExpiring) {
+                updateMessageTimersOnly();
+            }
         }
     }, 1000);
+}
+
+function updateMessageTimersOnly() {
+    const now = Date.now();
+    const timerEls = messagesFeed.querySelectorAll('[data-expires-at]');
+    timerEls.forEach((el) => {
+        const expIso = el.getAttribute('data-expires-at');
+        const editedSuffix = el.getAttribute('data-edited') || '';
+        if (!expIso) return;
+        const remainingSec = Math.max(0, Math.ceil((new Date(expIso).getTime() - now) / 1000));
+        const mins = Math.floor(remainingSec / 60);
+        const secs = remainingSec % 60;
+        el.textContent = `Deletes in ${mins}:${String(secs).padStart(2, '0')}${editedSuffix}`;
+    });
 }
 
 function getReceiptHtml(msg) {
@@ -1704,6 +1751,7 @@ function getReceiptHtml(msg) {
 }
 
 function renderMessages() {
+    stopCurrentVoicePlayback();
     messagesFeed.innerHTML = '';
 
     if (!activeContactPhone) {
@@ -1741,17 +1789,52 @@ function renderMessages() {
         contentCol.className = 'msg-text';
 
         if (msg.audio_data) {
+            const voiceBox = document.createElement('div');
+            voiceBox.style.display = 'flex';
+            voiceBox.style.alignItems = 'center';
+            voiceBox.style.gap = '8px';
+
+            const playBtn = document.createElement('button');
+            playBtn.type = 'button';
+            playBtn.className = 'edit-msg-btn';
+            playBtn.textContent = 'Play';
+
             const audioEl = document.createElement('audio');
-            audioEl.controls = true;
-            audioEl.preload = 'metadata';
             audioEl.src = msg.audio_data;
-            audioEl.className = 'msg-audio';
-            audioEl.addEventListener('play', () => {
+            audioEl.preload = 'auto';
+            audioEl.muted = false;
+            audioEl.volume = 1.0;
+
+            playBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
                 ensureAudioContextUnlocked();
-                audioEl.muted = false;
-                audioEl.volume = 1.0;
+                if (currentPlayingAudio === audioEl && !audioEl.paused) {
+                    stopCurrentVoicePlayback();
+                    return;
+                }
+                stopCurrentVoicePlayback();
+                currentPlayingAudio = audioEl;
+                currentPlayingBtn = playBtn;
+                playBtn.textContent = 'Stop';
+                try {
+                    await audioEl.play();
+                } catch (_) {
+                    stopCurrentVoicePlayback();
+                }
             });
-            contentCol.appendChild(audioEl);
+
+            audioEl.addEventListener('ended', () => {
+                if (currentPlayingAudio === audioEl) {
+                    stopCurrentVoicePlayback();
+                }
+            });
+
+            const vnLabel = document.createElement('span');
+            vnLabel.textContent = 'Voice note';
+
+            voiceBox.appendChild(playBtn);
+            voiceBox.appendChild(vnLabel);
+            contentCol.appendChild(voiceBox);
         } else if (msg.file_data && msg.file_type && msg.file_type.startsWith('image/')) {
             const imgEl = document.createElement('img');
             imgEl.src = msg.file_data;
@@ -1786,7 +1869,18 @@ function renderMessages() {
 
         const footerDiv = document.createElement('div');
         footerDiv.className = 'msg-footer';
-        footerDiv.innerHTML = `<span>${timerLabel}${editedLabel}</span>${receiptHtml}`;
+
+        const timerSpan = document.createElement('span');
+        timerSpan.textContent = `${timerLabel}${editedLabel}`;
+        if (msg.expires_at) {
+            timerSpan.setAttribute('data-expires-at', msg.expires_at);
+            if (editedLabel) timerSpan.setAttribute('data-edited', editedLabel);
+        }
+
+        footerDiv.appendChild(timerSpan);
+        if (receiptHtml) {
+            footerDiv.insertAdjacentHTML('beforeend', receiptHtml);
+        }
 
         bubble.appendChild(topRow);
         bubble.appendChild(footerDiv);
