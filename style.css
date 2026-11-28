@@ -600,3 +600,35 @@ html, body {
         max-width: 86%;
     }
 }
+.app-shell {
+    position: relative;
+}
+
+.global-call-banner {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 999;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+.vn-player-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 190px;
+}
+
+.vn-seek {
+    flex: 1;
+    width: 110px;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.vn-time {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
