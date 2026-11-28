@@ -29,8 +29,10 @@ let presenceInterval = null;
 let ringInterval = null;
 let audioCtx = null;
 let deferredInstallPrompt = null;
+let isFetchingConversation = false;
+let pendingConversationRefresh = false;
 
-// Voice recording & WhatsApp-style decoded buffer playback state
+// Voice recording & WhatsApp-style auto-decoded buffer playback state
 let voiceAudioCtx = null;
 let voiceScriptNode = null;
 let voiceSourceNode = null;
@@ -42,6 +44,7 @@ let voiceSeconds = 0;
 let isRecordingVoice = false;
 
 const decodedAudioCache = new Map();
+const decodingAudioPromises = new Map();
 let activeVnSource = null;
 let activeVnMsgId = null;
 let activeVnBuffer = null;
@@ -556,6 +559,7 @@ window.addEventListener('beforeunload', () => {
     if (!currentUserPhone) return;
     setOnlineStatus(false);
 });
+
 tabLogin.addEventListener('click', () => {
     authMode = 'login';
     tabLogin.classList.add('active');
@@ -716,7 +720,7 @@ function saveCachedMessages(phone, peerPhone, msgs) {
     try {
         const keys = getCacheKeys(phone);
         const safeList = msgs
-            .filter((m) => !m.is_call_signal)
+            .filter((m) => !m.is_call_signal && !String(m.id).startsWith('temp_'))
             .slice(-40);
         localStorage.setItem(`${keys.messagesPrefix}${peerPhone}`, JSON.stringify(safeList));
     } catch (_) {}
@@ -762,6 +766,8 @@ logoutBtn.addEventListener('click', async () => {
     activeContactPhone = '';
     contacts = [];
     activeMessages = [];
+    decodedAudioCache.clear();
+    decodingAudioPromises.clear();
     updatePageTitleBadge(0);
 
     updateComposerAndCallState();
@@ -879,7 +885,7 @@ async function loadSavedContacts() {
 
 async function refreshContactsMeta() {
     await loadSavedContacts();
-    renderMessages();
+    updateReceiptsOnly();
 }
 
 function updateActiveChatHeader() {
@@ -1009,87 +1015,111 @@ async function selectContact(phone) {
 
 async function fetchConversation() {
     if (!activeContactPhone) return;
-
-    updateComposerAndCallState();
-
-    const { data, error } = await supabaseClient
-        .from('genz_messages')
-        .select('*')
-        .or(
-            `and(sender_phone.eq.${currentUserPhone},receiver_phone.eq.${activeContactPhone}),and(sender_phone.eq.${activeContactPhone},receiver_phone.eq.${currentUserPhone})`
-        )
-        .order('created_at', { ascending: true })
-        .limit(80);
-
-    if (error) {
-        console.error(error.message);
+    if (isFetchingConversation) {
+        pendingConversationRefresh = true;
         return;
     }
 
-    const now = Date.now();
-    const validMessages = [];
-    const expiredIds = [];
-    const unreadToMark = [];
+    isFetchingConversation = true;
+    const peerAtStart = activeContactPhone;
+    updateComposerAndCallState();
 
-    for (const msg of (data || [])) {
-        if (msg.is_call_signal) continue;
-
-        if (msg.expires_at && new Date(msg.expires_at).getTime() <= now) {
-            expiredIds.push(msg.id);
-            continue;
-        }
-
-        if (msg.receiver_phone === currentUserPhone && !document.hidden && (!msg.expires_at || !msg.read_at)) {
-            const openedAtIso = msg.opened_at || new Date(now).toISOString();
-            const expiresAtIso = msg.expires_at || new Date(now + TEN_MINUTES_MS).toISOString();
-            const readAtIso = msg.read_at || new Date(now).toISOString();
-
-            msg.opened_at = openedAtIso;
-            msg.expires_at = expiresAtIso;
-            msg.read_at = readAtIso;
-
-            unreadToMark.push({
-                id: msg.id,
-                opened_at: openedAtIso,
-                expires_at: expiresAtIso,
-                read_at: readAtIso
-            });
-        }
-
-        validMessages.push(msg);
-    }
-
-    if (expiredIds.length > 0) {
-        await supabaseClient.from('genz_messages').delete().in('id', expiredIds);
-    }
-
-    if (unreadToMark.length > 0) {
-        const ids = unreadToMark.map((item) => item.id);
-        await supabaseClient
+    try {
+        const { data, error } = await supabaseClient
             .from('genz_messages')
-            .update({
-                opened_at: unreadToMark[0].opened_at,
-                expires_at: unreadToMark[0].expires_at,
-                read_at: unreadToMark[0].read_at
-            })
-            .in('id', ids);
-    }
+            .select('*')
+            .or(
+                `and(sender_phone.eq.${currentUserPhone},receiver_phone.eq.${peerAtStart}),and(sender_phone.eq.${peerAtStart},receiver_phone.eq.${currentUserPhone})`
+            )
+            .order('created_at', { ascending: true })
+            .limit(80);
 
-    activeMessages = validMessages;
-    saveCachedMessages(currentUserPhone, activeContactPhone, activeMessages);
-    renderMessages();
+        if (error) {
+            console.error(error.message);
+            return;
+        }
+
+        if (activeContactPhone !== peerAtStart) return;
+
+        const now = Date.now();
+        const validMessages = [];
+        const expiredIds = [];
+        const unreadToMark = [];
+
+        for (const msg of (data || [])) {
+            if (msg.is_call_signal) continue;
+
+            if (msg.expires_at && new Date(msg.expires_at).getTime() <= now) {
+                expiredIds.push(msg.id);
+                continue;
+            }
+
+            if (msg.receiver_phone === currentUserPhone && !document.hidden && (!msg.expires_at || !msg.read_at)) {
+                const openedAtIso = msg.opened_at || new Date(now).toISOString();
+                const expiresAtIso = msg.expires_at || new Date(now + TEN_MINUTES_MS).toISOString();
+                const readAtIso = msg.read_at || new Date(now).toISOString();
+
+                msg.opened_at = openedAtIso;
+                msg.expires_at = expiresAtIso;
+                msg.read_at = readAtIso;
+
+                unreadToMark.push({
+                    id: msg.id,
+                    opened_at: openedAtIso,
+                    expires_at: expiresAtIso,
+                    read_at: readAtIso
+                });
+            }
+
+            validMessages.push(msg);
+        }
+
+        const stillPendingOptimistic = activeMessages.filter((m) =>
+            String(m.id).startsWith('temp_') &&
+            m.sender_phone === currentUserPhone &&
+            m.receiver_phone === peerAtStart &&
+            !validMessages.some((dbMsg) => dbMsg.message_text === m.message_text && Math.abs(new Date(dbMsg.created_at).getTime() - new Date(m.created_at).getTime()) < 15000)
+        );
+
+        activeMessages = [...validMessages, ...stillPendingOptimistic];
+        saveCachedMessages(currentUserPhone, peerAtStart, validMessages);
+        renderMessages();
+
+        if (expiredIds.length > 0) {
+            await supabaseClient.from('genz_messages').delete().in('id', expiredIds);
+        }
+
+        if (unreadToMark.length > 0) {
+            const ids = unreadToMark.map((item) => item.id);
+            await supabaseClient
+                .from('genz_messages')
+                .update({
+                    opened_at: unreadToMark[0].opened_at,
+                    expires_at: unreadToMark[0].expires_at,
+                    read_at: unreadToMark[0].read_at
+                })
+                .in('id', ids);
+        }
+    } finally {
+        isFetchingConversation = false;
+        if (pendingConversationRefresh) {
+            pendingConversationRefresh = false;
+            fetchConversation();
+        }
+    }
 }
 messageForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
     if (!text || !activeContactPhone) return;
 
+    const targetPeer = activeContactPhone;
     const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const nowIso = new Date().toISOString();
     const optimisticMsg = {
         id: tempId,
         sender_phone: currentUserPhone,
-        receiver_phone: activeContactPhone,
+        receiver_phone: targetPeer,
         message_text: text,
         created_at: nowIso,
         delivered_at: nowIso
@@ -1101,14 +1131,16 @@ messageForm.addEventListener('submit', async (e) => {
     messageInput.value = '';
     messageInput.focus();
 
-    const { error } = await supabaseClient
+    const { data: insertedRow, error } = await supabaseClient
         .from('genz_messages')
         .insert([{
             sender_phone: currentUserPhone,
-            receiver_phone: activeContactPhone,
+            receiver_phone: targetPeer,
             message_text: text,
             delivered_at: nowIso
-        }]);
+        }])
+        .select('*')
+        .maybeSingle();
 
     if (error) {
         activeMessages = activeMessages.filter((m) => m.id !== tempId);
@@ -1117,10 +1149,13 @@ messageForm.addEventListener('submit', async (e) => {
         return;
     }
 
-    await Promise.all([
-        fetchConversation(),
-        loadSavedContacts()
-    ]);
+    if (insertedRow && activeContactPhone === targetPeer) {
+        activeMessages = activeMessages.map((m) => (m.id === tempId ? insertedRow : m));
+        saveCachedMessages(currentUserPhone, targetPeer, activeMessages);
+        renderMessages();
+    }
+
+    loadSavedContacts();
 });
 
 attachBtn.addEventListener('click', () => {
@@ -1131,6 +1166,8 @@ attachBtn.addEventListener('click', () => {
 attachmentFileInput.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     if (!file || !activeContactPhone) return;
+
+    const targetPeer = activeContactPhone;
 
     try {
         let filePayload = '';
@@ -1152,28 +1189,51 @@ attachmentFileInput.addEventListener('change', async (e) => {
             });
         }
 
+        const tempId = `temp_file_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const nowIso = new Date().toISOString();
-        const { error } = await supabaseClient
+        const optimisticFileMsg = {
+            id: tempId,
+            sender_phone: currentUserPhone,
+            receiver_phone: targetPeer,
+            message_text: file.name,
+            file_data: filePayload,
+            file_name: file.name,
+            file_type: mimeType,
+            created_at: nowIso,
+            delivered_at: nowIso
+        };
+
+        activeMessages = [...activeMessages, optimisticFileMsg];
+        renderMessages();
+
+        const { data: insertedFileRow, error } = await supabaseClient
             .from('genz_messages')
             .insert([{
                 sender_phone: currentUserPhone,
-                receiver_phone: activeContactPhone,
+                receiver_phone: targetPeer,
                 message_text: file.name,
                 file_data: filePayload,
                 file_name: file.name,
                 file_type: mimeType,
                 delivered_at: nowIso
-            }]);
+            }])
+            .select('*')
+            .maybeSingle();
 
         if (error) {
+            activeMessages = activeMessages.filter((m) => m.id !== tempId);
+            renderMessages();
             alert('Failed to send file: ' + error.message);
             return;
         }
 
-        await Promise.all([
-            fetchConversation(),
-            loadSavedContacts()
-        ]);
+        if (insertedFileRow && activeContactPhone === targetPeer) {
+            activeMessages = activeMessages.map((m) => (m.id === tempId ? insertedFileRow : m));
+            saveCachedMessages(currentUserPhone, targetPeer, activeMessages);
+            renderMessages();
+        }
+
+        loadSavedContacts();
     } catch (_) {
         alert('Could not attach this file.');
     } finally {
@@ -1260,7 +1320,7 @@ function resetVnUiForId(msgId, totalSec = 0) {
     const btn = container.querySelector('.vn-play-btn');
     const seek = container.querySelector('.vn-seek');
     const timeEl = container.querySelector('.vn-time');
-    if (btn) btn.textContent = 'Play';
+    if (btn && !btn.disabled) btn.textContent = 'Play';
     if (seek) seek.value = '0';
     if (timeEl) timeEl.textContent = `0:00 / ${formatClockSec(totalSec)}`;
 }
@@ -1292,27 +1352,46 @@ function stopCurrentVoicePlayback(resetSeek = true) {
     }
 }
 
-async function decodeVoiceDataUrl(msgId, dataUrl) {
+// Auto-download / decode WAV buffer in background as soon as message appears
+function decodeVoiceDataUrl(msgId, dataUrl) {
+    if (!msgId || !dataUrl) return Promise.resolve(null);
     if (decodedAudioCache.has(msgId)) {
-        return decodedAudioCache.get(msgId);
+        return Promise.resolve(decodedAudioCache.get(msgId));
     }
-    const ctx = ensureAudioContextUnlocked();
-    if (!ctx || !dataUrl) return null;
-
-    const base64Part = dataUrl.split(',')[1];
-    if (!base64Part) return null;
-
-    const binaryStr = atob(base64Part);
-    const len = binaryStr.length;
-    const arrayBuffer = new ArrayBuffer(len);
-    const view = new Uint8Array(arrayBuffer);
-    for (let i = 0; i < len; i++) {
-        view[i] = binaryStr.charCodeAt(i);
+    if (decodingAudioPromises.has(msgId)) {
+        return decodingAudioPromises.get(msgId);
     }
 
-    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-    decodedAudioCache.set(msgId, audioBuffer);
-    return audioBuffer;
+    const promise = (async () => {
+        try {
+            const base64Part = dataUrl.split(',')[1];
+            if (!base64Part) return null;
+
+            const binaryStr = atob(base64Part);
+            const len = binaryStr.length;
+            const arrayBuffer = new ArrayBuffer(len);
+            const view = new Uint8Array(arrayBuffer);
+            for (let i = 0; i < len; i++) {
+                view[i] = binaryStr.charCodeAt(i);
+            }
+
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) return null;
+            const tempCtx = audioCtx || new AudioContextClass();
+            if (!audioCtx) audioCtx = tempCtx;
+
+            const audioBuffer = await tempCtx.decodeAudioData(arrayBuffer.slice(0));
+            decodedAudioCache.set(msgId, audioBuffer);
+            return audioBuffer;
+        } catch (_) {
+            return null;
+        } finally {
+            decodingAudioPromises.delete(msgId);
+        }
+    })();
+
+    decodingAudioPromises.set(msgId, promise);
+    return promise;
 }
 
 function startBufferPlaybackFrom(msgId, audioBuffer, offsetSec) {
@@ -1336,7 +1415,10 @@ function startBufferPlaybackFrom(msgId, audioBuffer, offsetSec) {
     const btn = container?.querySelector('.vn-play-btn');
     const seek = container?.querySelector('.vn-seek');
     const timeEl = container?.querySelector('.vn-time');
-    if (btn) btn.textContent = 'Stop';
+    if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Stop';
+    }
 
     source.onended = () => {
         if (activeVnSource === source) {
@@ -1466,8 +1548,22 @@ async function finalizeVoiceRecording(shouldSend) {
         return;
     }
 
+    const tempId = `temp_vn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const nowIso = new Date().toISOString();
-    const { error } = await supabaseClient
+    const optimisticVn = {
+        id: tempId,
+        sender_phone: currentUserPhone,
+        receiver_phone: targetPeer,
+        message_text: 'Voice note',
+        audio_data: wavDataUrl,
+        created_at: nowIso,
+        delivered_at: nowIso
+    };
+
+    activeMessages = [...activeMessages, optimisticVn];
+    renderMessages();
+
+    const { data: insertedVn, error } = await supabaseClient
         .from('genz_messages')
         .insert([{
             sender_phone: currentUserPhone,
@@ -1475,17 +1571,28 @@ async function finalizeVoiceRecording(shouldSend) {
             message_text: 'Voice note',
             audio_data: wavDataUrl,
             delivered_at: nowIso
-        }]);
+        }])
+        .select('*')
+        .maybeSingle();
 
     if (error) {
+        activeMessages = activeMessages.filter((m) => m.id !== tempId);
+        renderMessages();
         alert('Failed to send voice note: ' + error.message);
         return;
     }
 
-    await Promise.all([
-        fetchConversation(),
-        loadSavedContacts()
-    ]);
+    if (insertedVn && activeContactPhone === targetPeer) {
+        const cachedBuf = decodedAudioCache.get(tempId);
+        if (cachedBuf) {
+            decodedAudioCache.set(String(insertedVn.id), cachedBuf);
+        }
+        activeMessages = activeMessages.map((m) => (m.id === tempId ? insertedVn : m));
+        saveCachedMessages(currentUserPhone, targetPeer, activeMessages);
+        renderMessages();
+    }
+
+    loadSavedContacts();
 }
 
 function stopVoiceRecording(shouldSend) {
@@ -1716,7 +1823,6 @@ async function handleIncomingCallSignal(row) {
         cleanupCall();
     }
 }
-
 async function editMessage(msg) {
     if (!msg || msg.sender_phone !== currentUserPhone) return;
     const updated = prompt('Edit your message:', msg.message_text);
@@ -1769,7 +1875,16 @@ function subscribeRealtime() {
                         playedNotificationIds.add(row.id);
                         await handleIncomingMessageAlert(row.sender_phone, row.message_text || 'New message');
                     }
+                    if (activeContactPhone === row.sender_phone) {
+                        const alreadyExists = activeMessages.some((m) => String(m.id) === String(row.id));
+                        if (!alreadyExists) {
+                            activeMessages = [...activeMessages, row];
+                            saveCachedMessages(currentUserPhone, activeContactPhone, activeMessages);
+                            renderMessages();
+                        }
+                    }
                 }
+
                 if (activeContactPhone) {
                     await fetchConversation();
                 }
@@ -1858,8 +1973,44 @@ function getReceiptHtml(msg) {
     return '<span class="receipt-ticks sent" title="Sent">✓</span>';
 }
 
+function updateReceiptsOnly() {
+    if (!activeContactPhone || !activeMessages.length) return;
+    const bubbles = messagesFeed.querySelectorAll('.msg-bubble.msg-out');
+    let idx = 0;
+    activeMessages.forEach((msg) => {
+        if (msg.sender_phone !== currentUserPhone) return;
+        const bubble = bubbles[idx++];
+        if (!bubble) return;
+        const footer = bubble.querySelector('.msg-footer');
+        if (!footer) return;
+        const existingTicks = footer.querySelector('.receipt-ticks');
+        if (existingTicks) existingTicks.remove();
+        footer.insertAdjacentHTML('beforeend', getReceiptHtml(msg));
+    });
+}
+
 function renderMessages() {
-    stopCurrentVoicePlayback(true);
+    const currentlyPlayingId = activeVnMsgId;
+    const wasPlaying = Boolean(activeVnSource);
+    const savedOffset = currentlyPlayingId && activeVnBuffer
+        ? Math.min(activeVnBuffer.duration, activeVnOffsetSec + ((audioCtx?.currentTime || activeVnStartTime) - activeVnStartTime))
+        : 0;
+
+    if (activeVnUiTimer) {
+        clearInterval(activeVnUiTimer);
+        activeVnUiTimer = null;
+    }
+    if (activeVnSource) {
+        try {
+            activeVnSource.onended = null;
+            activeVnSource.stop();
+            activeVnSource.disconnect();
+        } catch (_) {}
+        activeVnSource = null;
+    }
+    activeVnMsgId = null;
+    activeVnBuffer = null;
+
     messagesFeed.innerHTML = '';
 
     if (!activeContactPhone) {
@@ -1905,7 +2056,6 @@ function renderMessages() {
             const playBtn = document.createElement('button');
             playBtn.type = 'button';
             playBtn.className = 'edit-msg-btn vn-play-btn';
-            playBtn.textContent = 'Play';
 
             const seekInput = document.createElement('input');
             seekInput.type = 'range';
@@ -1918,11 +2068,36 @@ function renderMessages() {
             timeLabel.className = 'vn-time';
             timeLabel.textContent = '0:00 / 0:00';
 
-            decodeVoiceDataUrl(msgKey, msg.audio_data).then((buf) => {
-                if (buf && timeLabel.isConnected) {
-                    timeLabel.textContent = `0:00 / ${formatClockSec(buf.duration)}`;
+            const cachedBuf = decodedAudioCache.get(msgKey);
+            if (cachedBuf) {
+                playBtn.disabled = false;
+                playBtn.textContent = 'Play';
+                timeLabel.textContent = `0:00 / ${formatClockSec(cachedBuf.duration)}`;
+                if (wasPlaying && currentlyPlayingId === msgKey) {
+                    setTimeout(() => {
+                        if (playBtn.isConnected) {
+                            startBufferPlaybackFrom(msgKey, cachedBuf, savedOffset);
+                        }
+                    }, 0);
                 }
-            }).catch(() => {});
+            } else {
+                playBtn.disabled = true;
+                playBtn.textContent = 'Downloading...';
+                decodeVoiceDataUrl(msgKey, msg.audio_data).then((buf) => {
+                    if (!playBtn.isConnected) return;
+                    if (buf) {
+                        playBtn.disabled = false;
+                        playBtn.textContent = 'Play';
+                        timeLabel.textContent = `0:00 / ${formatClockSec(buf.duration)}`;
+                        if (wasPlaying && currentlyPlayingId === msgKey) {
+                            startBufferPlaybackFrom(msgKey, buf, savedOffset);
+                        }
+                    } else {
+                        playBtn.disabled = false;
+                        playBtn.textContent = 'Play';
+                    }
+                });
+            }
 
             playBtn.addEventListener('click', async (e) => {
                 e.stopPropagation();
@@ -1930,32 +2105,26 @@ function renderMessages() {
                     stopCurrentVoicePlayback(true);
                     return;
                 }
-                playBtn.textContent = 'Loading...';
-                try {
-                    const buf = await decodeVoiceDataUrl(msgKey, msg.audio_data);
-                    if (!buf) {
-                        playBtn.textContent = 'Play';
-                        return;
-                    }
-                    const currentSliderPos = Number(seekInput.value || 0) / 1000;
-                    startBufferPlaybackFrom(msgKey, buf, currentSliderPos * (buf.duration || 0));
-                } catch (_) {
+                const buf = decodedAudioCache.get(msgKey) || await decodeVoiceDataUrl(msgKey, msg.audio_data);
+                if (!buf) {
+                    playBtn.disabled = false;
                     playBtn.textContent = 'Play';
+                    return;
                 }
+                const currentSliderPos = Number(seekInput.value || 0) / 1000;
+                startBufferPlaybackFrom(msgKey, buf, currentSliderPos * (buf.duration || 0));
             });
 
             seekInput.addEventListener('change', async (e) => {
                 e.stopPropagation();
-                try {
-                    const buf = await decodeVoiceDataUrl(msgKey, msg.audio_data);
-                    if (!buf) return;
-                    const ratio = Number(seekInput.value || 0) / 1000;
-                    const targetSec = ratio * (buf.duration || 0);
-                    timeLabel.textContent = `${formatClockSec(targetSec)} / ${formatClockSec(buf.duration)}`;
-                    if (activeVnMsgId === msgKey && activeVnSource) {
-                        startBufferPlaybackFrom(msgKey, buf, targetSec);
-                    }
-                } catch (_) {}
+                const buf = decodedAudioCache.get(msgKey) || await decodeVoiceDataUrl(msgKey, msg.audio_data);
+                if (!buf) return;
+                const ratio = Number(seekInput.value || 0) / 1000;
+                const targetSec = ratio * (buf.duration || 0);
+                timeLabel.textContent = `${formatClockSec(targetSec)} / ${formatClockSec(buf.duration)}`;
+                if (activeVnMsgId === msgKey && activeVnSource) {
+                    startBufferPlaybackFrom(msgKey, buf, targetSec);
+                }
             });
 
             voiceBox.appendChild(playBtn);
