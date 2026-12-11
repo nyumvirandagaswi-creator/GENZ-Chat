@@ -38,7 +38,8 @@ body.theme-light {
     padding: 0;
 }
 
-html, body {
+html,
+body {
     height: 100%;
     min-height: 100dvh;
     background-color: var(--bg-app);
@@ -156,6 +157,7 @@ html, body {
 }
 
 .app-shell {
+    position: relative;
     height: 100dvh;
     min-height: 100dvh;
     width: 100%;
@@ -421,6 +423,15 @@ html, body {
     font-weight: 600;
 }
 
+.global-call-banner {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 999;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
 .call-banner-actions {
     display: flex;
     gap: 8px;
@@ -538,6 +549,26 @@ html, body {
     background: rgba(255, 255, 255, 0.16);
 }
 
+.vn-player-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 190px;
+}
+
+.vn-seek {
+    flex: 1;
+    width: 110px;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.vn-time {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
 .msg-footer {
     display: flex;
     align-items: center;
@@ -599,68 +630,4 @@ html, body {
     .msg-bubble {
         max-width: 86%;
     }
-}
-.app-shell {
-    position: relative;
-}
-
-.global-call-banner {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    z-index: 999;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-}
-
-.vn-player-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 190px;
-}
-
-.vn-seek {
-    flex: 1;
-    width: 110px;
-    accent-color: var(--accent);
-    cursor: pointer;
-}
-
-.vn-time {
-    font-size: 11px;
-    color: var(--text-muted);
-    white-space: nowrap;
-}
-.app-shell {
-    position: relative;
-}
-
-.global-call-banner {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    z-index: 999;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-}
-
-.vn-player-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 190px;
-}
-
-.vn-seek {
-    flex: 1;
-    width: 110px;
-    accent-color: var(--accent);
-    cursor: pointer;
-}
-
-.vn-time {
-    font-size: 11px;
-    color: var(--text-muted);
-    white-space: nowrap;
 }
